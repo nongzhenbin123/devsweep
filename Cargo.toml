@@ -2,9 +2,10 @@
 name = "devsweep"
 version = "0.1.0"
 edition = "2021"
-description = "A blazing-fast, safe, cross-platform CLI & TUI tool to find and clean build artifacts across multi-language projects."
+description = "A fast, safe, cross-platform CLI & TUI tool to find and clean build artifacts across multi-language projects."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/nongzhenbin123/devsweep"
 keywords = ["cli", "tui", "cleaner", "disk-usage", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -14,7 +15,6 @@ clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 humansize = "2.1"
 ratatui = "0.29"
-rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 trash = "5"

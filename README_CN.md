@@ -2,31 +2,46 @@
 
 [English](README.md) | 简体中文
 
-**一个用 Rust 编写的高性能、默认安全、跨平台多语言开发缓存清理 CLI & TUI 工具。**
+**一个用 Rust 编写的高性能、安全优先、跨平台多语言开发缓存清理 CLI & TUI 工具。**
 
-轻松扫描并清理散落在硬盘各处的 `target/`、`node_modules/`、`.venv/`、`build/` 等巨型构建产物，一键释放数十 GB 空间。
+轻松扫描并安全清理散落在硬盘各处的 `target/`、`node_modules/`、`.venv/` 等构建产物，不再担心误删用户文件或卡死界面。
 
-## 为什么做 `devsweep`？
+## 核心安全与架构设计
 
-开发者的硬盘总会被旧项目的 `target/`（Rust 编译产物动辄几 GB）、`node_modules/`、`.venv/`、`build/` 悄悄占满。现有工具要么只支持单一语言，要么默认直接永久删除，风险较高。
-
-`devsweep` 的三大核心设计：
-1. **多语言项目指纹校验（防误删）**：绝不盲目按文件夹名删除。每个命中目录都必须通过**同级项目指纹文件校验**（例如 Rust `target` 必须同级存在 `Cargo.toml`，Maven `target` 必须存在 `pom.xml`，CMake `build` 必须存在 `CMakeLists.txt`）。
-2. **默认安全：回收站优先**：默认通过系统回收站 / Trash 移除（支持 Windows / macOS / Linux），误删可一键还原；仅在显式指定 `--permanent` 时才永久删除，CLI 模式内置 `--dry-run` 演练与二次确认。
-3. **极速并发扫描**：遍历目录时对已命中的依赖/构建树直接剪枝，不递归钻入嵌套依赖；再通过 `rayon` 线程池并发统计体积与项目闲置天数。
+1. **靠项目标记识别，绝不只看目录名**：
+   - `target/`：必须同级存在 `Cargo.toml` 或 `pom.xml`。
+   - `node_modules/`：必须同级存在 `package.json`。
+   - `.venv/` / `venv/`：必须**目录内部**存在 `pyvenv.cfg`。
+   - `dist/`、`build/`：标记为谨慎项（`[!]`），**默认不参与全选或默认 CLI 清理**（防止误删手写或已提交产物）。
+2. **多层防误删护栏**：
+   - 不跟随软链接和 Windows NTFS Junction / Reparse Point。
+   - 含有 **Git 已跟踪文件**的目录直接跳过（通过 `git ls-files` 验证）。
+   - 删除前再次校验项目标记、软链/Junction 状态与 Git 跟踪状态。
+   - 直接使用 `walkdir` 遍历，避开 `ignore` crate 默认遵守 `.gitignore` 和跳过隐藏目录导致漏扫 `target/`、`node_modules/`、`.venv/` 的坑。
+3. **明确区分“移入回收站”与“永久释放”**：
+   - 默认移入系统回收站 / Trash，并在界面和输出中明确提示：**清空回收站前磁盘占用不会减少**。
+   - Windows 上通过 `IFileOperation` 移入回收站，避免超出回收站容量时被静默永久删除。
+   - 永久删除需显式触发（`--permanent` 或 TUI 中按 `Shift+D`），且必须输入 `DELETE` 二次确认。
+4. **后台线程流式扫描与清理，绝不卡界面**：
+   - 启动即渲染 TUI，扫描在后台线程进行并通过 channel 逐条推送结果；大型 `node_modules/` 清理同样在后台线程执行并实时汇报进度。
+5. **“最后活跃时间”只看源码与 Git 提交**：
+   - 综合最近一次 `git log` 提交时间与源码文件修改时间，绝不使用构建产物目录自身的修改时间。
 
 ## 支持的语言与生态
 
-| 语言 / 生态 | 识别的产物目录 | 必须存在的同级项目指纹 |
-| :--- | :--- | :--- |
-| **Rust** | `target` | `Cargo.toml` |
-| **Node.js** | `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` | `package.json` |
-| **Python** | `.venv`, `venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | `pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile` |
-| **Java / Kotlin** | `target`, `build`, `.gradle` | `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)` |
-| **.NET** | `bin`, `obj` | `*.csproj`, `*.fsproj`, `*.vbproj` |
-| **Zig** | `.zig-cache`, `zig-cache`, `zig-out` | `build.zig` |
-| **Swift** | `.build` | `Package.swift` |
-| **C / C++** | `cmake-build-*`, `build` | `CMakeLists.txt` |
+| 语言 / 生态 | 识别的产物目录 | 必须满足的项目标记 | 风险级别 |
+| :--- | :--- | :--- | :--- |
+| **Rust** | `target` | 同级 `Cargo.toml` | 安全 |
+| **Node.js** | `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` | 同级 `package.json` | 安全 |
+| **Node.js** | `dist`, `build` | 同级 `package.json` | 谨慎（`[!]`，默认不选） |
+| **Python** | `.venv`, `venv` | 内部含 `pyvenv.cfg` | 安全 |
+| **Python** | `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | 同级 Python 项目配置 | 安全 |
+| **Java / Kotlin** | `target` / `.gradle` | 同级 `pom.xml` / Gradle 文件 | 安全 |
+| **Java / Kotlin** | `build` | 同级 Gradle 文件 | 谨慎（`[!]`，默认不选） |
+| **.NET** | `bin`, `obj` | 同级 `*.csproj` / `*.fsproj` / `*.vbproj` | 安全 |
+| **Zig** | `.zig-cache`, `zig-cache`, `zig-out` | 同级 `build.zig` | 安全 |
+| **Swift** | `.build` | 同级 `Package.swift` | 安全 |
+| **C / C++** | `cmake-build-*`, `build` | 同级 `CMakeLists.txt` | 谨慎（`[!]`，默认不选） |
 
 随时运行 `devsweep rules` 查看所有内置规则。
 
@@ -34,17 +49,17 @@
 
 ### 从源码编译安装
 ```bash
-git clone https://github.com/<你的用户名>/devsweep.git
+git clone https://github.com/nongzhenbin123/devsweep.git
 cd devsweep
 cargo install --path .
 ```
 
-### GitHub Releases 预编译单文件
-仓库已内置 `.github/workflows/release.yml`：只需打 tag（如 `git tag v0.1.0 && git push --tags`），GitHub Actions 会自动编译 Windows / macOS / Linux 跨平台单二进制并上传到 Releases。
+### 预编译单文件
+可前往 [GitHub Releases](https://github.com/nongzhenbin123/devsweep/releases) 下载 Windows / macOS / Linux 跨平台预编译二进制文件。
 
 ## 使用方法
 
-### 1. 交互式 TUI 模式（默认）
+### 1. 非阻塞交互式 TUI 模式（默认）
 ```bash
 # 扫描当前目录并进入交互式界面
 devsweep
@@ -62,28 +77,32 @@ devsweep D:\Projects --lang rust,node --min-size 100MB --older-than 30d
 | :--- | :--- |
 | `↑` / `↓` 或 `j` / `k` | 上下移动光标 |
 | `Space` | 勾选 / 取消当前目录 |
-| `a` | 全选 / 取消全选当前列表 |
+| `a` | 全选 / 取消全选所有**安全项**（谨慎项 `[!]` 不自动勾选） |
 | `s` | 切换排序方式（体积降序 / 闲置天数降序 / 路径升序） |
 | `/` | 实时关键字过滤（匹配项目名、语言、路径） |
-| `d` 或 `Enter` | 清理已勾选项（弹出二次确认框） |
-| `r` | 重新扫描 |
+| `d` 或 `Enter` | 将已勾选项移入回收站（带确认弹窗） |
+| `D`（Shift+D） | 永久删除已勾选项（需输入 `DELETE` 二次确认） |
+| `r` | 后台重新扫描 |
 | `q` 或 `Esc` | 清除过滤 / 退出 |
 
-### 2. 非交互式 CLI 模式（适合脚本与定时任务）
+### 2. 非交互式 CLI 模式
 ```bash
 # 终端表格列出扫描结果
 devsweep scan D:\Projects --min-size 50MB
 
-# 输出 JSON 供其他脚本处理
+# 输出 JSON 供脚本处理
 devsweep scan D:\Projects --json
 
 # 预览清理 60 天未动的项目缓存（不删任何文件）
 devsweep clean D:\Projects --older-than 60d --dry-run
 
-# 直接将匹配目录移入回收站（跳过确认）
+# 将安全项移入回收站（跳过确认）
 devsweep clean D:\Projects --older-than 60d --yes
 
-# 永久删除（不可恢复，谨慎使用）
+# 包含 dist/build 等谨慎项演练
+devsweep clean D:\Projects --older-than 60d --include-caution --dry-run
+
+# 永久删除并立即释放空间（不可恢复，谨慎使用）
 devsweep clean D:\Projects --older-than 90d --permanent
 ```
 

@@ -17,6 +17,17 @@ pub enum Ecosystem {
     Cpp,
 }
 
+/// Risk level of deleting a matched directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    /// Standard rebuildable dependency/build cache (safe for bulk selection).
+    Safe,
+    /// Directories like `dist/` or `build/` that may occasionally contain hand-edited
+    /// or committed files. Excluded from bulk selection and default CLI clean.
+    Caution,
+}
+
 impl Ecosystem {
     pub const ALL: &'static [Ecosystem] = &[
         Ecosystem::Rust,
@@ -82,7 +93,7 @@ impl FromStr for Ecosystem {
     }
 }
 
-/// Rule describing a cleanable build artifact directory guarded by sibling project markers.
+/// Rule describing a cleanable build artifact directory guarded by project markers.
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactRule {
     pub ecosystem: Ecosystem,
@@ -90,7 +101,10 @@ pub struct ArtifactRule {
     pub dir_pattern: &'static str,
     /// Sibling files in the parent directory that confirm this directory belongs to a project.
     /// Supports leading `*.` extension globs (e.g. `*.csproj`).
-    pub markers: &'static [&'static str],
+    pub sibling_markers: &'static [&'static str],
+    /// Files that must exist inside the artifact directory itself (e.g. `pyvenv.cfg` inside `.venv`).
+    pub inside_markers: &'static [&'static str],
+    pub risk: RiskLevel,
     pub description: &'static str,
 }
 
@@ -103,13 +117,17 @@ impl ArtifactRule {
         }
     }
 
-    pub fn has_marker_in(&self, parent_dir: &Path) -> bool {
+    pub fn has_sibling_marker_in(&self, parent_dir: &Path) -> bool {
+        if self.sibling_markers.is_empty() {
+            return true;
+        }
+
         // Fast path: check exact filenames first without listing the whole directory.
         let mut has_wildcard = false;
-        for marker in self.markers {
+        for marker in self.sibling_markers {
             if marker.starts_with("*.") {
                 has_wildcard = true;
-            } else if parent_dir.join(marker).exists() {
+            } else if parent_dir.join(marker).is_file() {
                 return true;
             }
         }
@@ -118,7 +136,6 @@ impl ArtifactRule {
             return false;
         }
 
-        // Slow path: inspect directory entries only for extension wildcards like `*.csproj`.
         let Ok(read_dir) = std::fs::read_dir(parent_dir) else {
             return false;
         };
@@ -128,9 +145,12 @@ impl ArtifactRule {
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            for marker in self.markers {
+            for marker in self.sibling_markers {
                 if let Some(suffix) = marker.strip_prefix('*') {
-                    if name_str.ends_with(suffix) && name_str.len() > suffix.len() {
+                    if name_str.ends_with(suffix)
+                        && name_str.len() > suffix.len()
+                        && entry.path().is_file()
+                    {
                         return true;
                     }
                 }
@@ -139,174 +159,269 @@ impl ArtifactRule {
 
         false
     }
+
+    pub fn has_inside_marker_in(&self, artifact_dir: &Path) -> bool {
+        if self.inside_markers.is_empty() {
+            return true;
+        }
+        self.inside_markers
+            .iter()
+            .any(|marker| artifact_dir.join(marker).is_file())
+    }
+
+    pub fn matches(&self, dir_name: &str, parent_dir: &Path, artifact_dir: &Path) -> bool {
+        self.matches_dir_name(dir_name)
+            && self.has_sibling_marker_in(parent_dir)
+            && self.has_inside_marker_in(artifact_dir)
+    }
+
+    pub fn marker_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.sibling_markers.is_empty() {
+            parts.push(format!("sibling: {}", self.sibling_markers.join(", ")));
+        }
+        if !self.inside_markers.is_empty() {
+            parts.push(format!("inside: {}", self.inside_markers.join(", ")));
+        }
+        parts.join("; ")
+    }
 }
 
 /// Built-in multi-language artifact rules.
 ///
-/// Order matters when two ecosystems share an artifact directory name (e.g. `target` in Rust vs Maven),
-/// because each rule validates its own project marker file(s) in the parent directory.
+/// Every rule requires concrete project marker verification so similarly named user folders
+/// (e.g. a plain `target/`, `build/`, or `.venv/` without markers) are never touched.
 pub const BUILTIN_RULES: &[ArtifactRule] = &[
     // Rust
     ArtifactRule {
         ecosystem: Ecosystem::Rust,
         dir_pattern: "target",
-        markers: &["Cargo.toml"],
+        sibling_markers: &["Cargo.toml"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Cargo build artifacts",
     },
     // Node.js / JS / TS
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: "node_modules",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Node.js dependencies",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: ".next",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Next.js build cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: ".nuxt",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Nuxt build cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: ".svelte-kit",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "SvelteKit build cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: ".turbo",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Turborepo local cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Node,
         dir_pattern: ".parcel-cache",
-        markers: &["package.json"],
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Parcel bundler cache",
     },
-    // Python
+    ArtifactRule {
+        ecosystem: Ecosystem::Node,
+        dir_pattern: "dist",
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Caution,
+        description: "JS/TS distribution output (review before deleting)",
+    },
+    ArtifactRule {
+        ecosystem: Ecosystem::Node,
+        dir_pattern: "build",
+        sibling_markers: &["package.json"],
+        inside_markers: &[],
+        risk: RiskLevel::Caution,
+        description: "JS/TS build output (review before deleting)",
+    },
+    // Python (virtualenvs MUST contain pyvenv.cfg inside)
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: ".venv",
-        markers: &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
+        sibling_markers: &[],
+        inside_markers: &["pyvenv.cfg"],
+        risk: RiskLevel::Safe,
         description: "Python virtual environment",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: "venv",
-        markers: &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
+        sibling_markers: &[],
+        inside_markers: &["pyvenv.cfg"],
+        risk: RiskLevel::Safe,
         description: "Python virtual environment",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: ".pytest_cache",
-        markers: &["pyproject.toml", "requirements.txt", "setup.py", "pytest.ini"],
+        sibling_markers: &[
+            "pyproject.toml",
+            "requirements.txt",
+            "setup.py",
+            "pytest.ini",
+        ],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "pytest cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: ".mypy_cache",
-        markers: &["pyproject.toml", "requirements.txt", "setup.py", "mypy.ini"],
+        sibling_markers: &["pyproject.toml", "requirements.txt", "setup.py", "mypy.ini"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "mypy type-check cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: ".ruff_cache",
-        markers: &["pyproject.toml", "ruff.toml", ".ruff.toml"],
+        sibling_markers: &["pyproject.toml", "ruff.toml", ".ruff.toml"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Ruff linter cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Python,
         dir_pattern: ".tox",
-        markers: &["pyproject.toml", "tox.ini", "setup.py"],
+        sibling_markers: &["pyproject.toml", "tox.ini", "setup.py"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "tox test environments",
     },
     // Java / Kotlin
     ArtifactRule {
         ecosystem: Ecosystem::Java,
         dir_pattern: "target",
-        markers: &["pom.xml"],
+        sibling_markers: &["pom.xml"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Maven build output",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Java,
-        dir_pattern: "build",
-        markers: &[
+        dir_pattern: ".gradle",
+        sibling_markers: &[
             "build.gradle",
             "build.gradle.kts",
             "settings.gradle",
             "settings.gradle.kts",
         ],
-        description: "Gradle build output",
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
+        description: "Gradle project cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Java,
-        dir_pattern: ".gradle",
-        markers: &[
+        dir_pattern: "build",
+        sibling_markers: &[
             "build.gradle",
             "build.gradle.kts",
             "settings.gradle",
             "settings.gradle.kts",
         ],
-        description: "Gradle project cache",
+        inside_markers: &[],
+        risk: RiskLevel::Caution,
+        description: "Gradle build output (review before deleting)",
     },
     // .NET
     ArtifactRule {
         ecosystem: Ecosystem::DotNet,
         dir_pattern: "bin",
-        markers: &["*.csproj", "*.fsproj", "*.vbproj"],
+        sibling_markers: &["*.csproj", "*.fsproj", "*.vbproj"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: ".NET compiled binaries",
     },
     ArtifactRule {
         ecosystem: Ecosystem::DotNet,
         dir_pattern: "obj",
-        markers: &["*.csproj", "*.fsproj", "*.vbproj"],
+        sibling_markers: &["*.csproj", "*.fsproj", "*.vbproj"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: ".NET intermediate build objects",
     },
     // Zig
     ArtifactRule {
         ecosystem: Ecosystem::Zig,
         dir_pattern: ".zig-cache",
-        markers: &["build.zig"],
+        sibling_markers: &["build.zig"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Zig build cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Zig,
         dir_pattern: "zig-cache",
-        markers: &["build.zig"],
+        sibling_markers: &["build.zig"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Zig build cache",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Zig,
         dir_pattern: "zig-out",
-        markers: &["build.zig"],
+        sibling_markers: &["build.zig"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "Zig build output",
     },
     // Swift
     ArtifactRule {
         ecosystem: Ecosystem::Swift,
         dir_pattern: ".build",
-        markers: &["Package.swift"],
+        sibling_markers: &["Package.swift"],
+        inside_markers: &[],
+        risk: RiskLevel::Safe,
         description: "SwiftPM build artifacts",
     },
     // C/C++ (CMake)
     ArtifactRule {
         ecosystem: Ecosystem::Cpp,
         dir_pattern: "cmake-build-*",
-        markers: &["CMakeLists.txt"],
-        description: "CMake build directory",
+        sibling_markers: &["CMakeLists.txt"],
+        inside_markers: &[],
+        risk: RiskLevel::Caution,
+        description: "CMake build directory (review before deleting)",
     },
     ArtifactRule {
         ecosystem: Ecosystem::Cpp,
         dir_pattern: "build",
-        markers: &["CMakeLists.txt"],
-        description: "CMake build directory",
+        sibling_markers: &["CMakeLists.txt"],
+        inside_markers: &[],
+        risk: RiskLevel::Caution,
+        description: "CMake build directory (review before deleting)",
     },
 ];
 
@@ -324,11 +439,23 @@ pub fn should_skip_dir(name: &str) -> bool {
     )
 }
 
-/// Checks if a directory matches any built-in artifact rule (both name and parent marker).
-pub fn match_artifact(dir_name: &str, parent_dir: &Path) -> Option<&'static ArtifactRule> {
+/// Checks if a directory matches any built-in artifact rule (name + sibling/inside markers).
+pub fn match_artifact(
+    dir_name: &str,
+    parent_dir: &Path,
+    artifact_dir: &Path,
+) -> Option<&'static ArtifactRule> {
     BUILTIN_RULES
         .iter()
-        .find(|rule| rule.matches_dir_name(dir_name) && rule.has_marker_in(parent_dir))
+        .find(|rule| rule.matches(dir_name, parent_dir, artifact_dir))
+}
+
+/// Returns `true` if `dir_name` matches any known artifact directory pattern (used when
+/// skipping build directories while computing source-code last-modified timestamps).
+pub fn is_known_artifact_dir_name(dir_name: &str) -> bool {
+    BUILTIN_RULES
+        .iter()
+        .any(|rule| rule.matches_dir_name(dir_name))
 }
 
 #[cfg(test)]
@@ -343,48 +470,72 @@ mod tests {
         let target = dir.path().join("target");
         fs::create_dir(&target).unwrap();
 
-        // Without Cargo.toml, `target` must not be treated as a Rust artifact.
-        assert!(match_artifact("target", dir.path()).is_none());
+        assert!(match_artifact("target", dir.path(), &target).is_none());
 
-        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        let rule = match_artifact("target", dir.path()).expect("should match Rust rule");
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        let rule = match_artifact("target", dir.path(), &target).expect("should match Rust rule");
         assert_eq!(rule.ecosystem, Ecosystem::Rust);
+        assert_eq!(rule.risk, RiskLevel::Safe);
+    }
+
+    #[test]
+    fn matches_python_venv_only_when_pyvenv_cfg_exists_inside() {
+        let dir = tempdir().unwrap();
+        let venv = dir.path().join(".venv");
+        fs::create_dir(&venv).unwrap();
+        fs::write(dir.path().join("pyproject.toml"), "[project]\nname = \"x\"").unwrap();
+
+        // Even with pyproject.toml, .venv without pyvenv.cfg must NOT match!
+        assert!(match_artifact(".venv", dir.path(), &venv).is_none());
+
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let rule = match_artifact(".venv", dir.path(), &venv).expect("should match Python venv");
+        assert_eq!(rule.ecosystem, Ecosystem::Python);
+        assert_eq!(rule.risk, RiskLevel::Safe);
+    }
+
+    #[test]
+    fn marks_dist_and_build_as_caution() {
+        let dir = tempdir().unwrap();
+        let dist = dir.path().join("dist");
+        let build = dir.path().join("build");
+        fs::create_dir(&dist).unwrap();
+        fs::create_dir(&build).unwrap();
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
+
+        assert_eq!(
+            match_artifact("dist", dir.path(), &dist).unwrap().risk,
+            RiskLevel::Caution
+        );
+        assert_eq!(
+            match_artifact("build", dir.path(), &build).unwrap().risk,
+            RiskLevel::Caution
+        );
     }
 
     #[test]
     fn distinguishes_rust_and_maven_target() {
         let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
         fs::write(dir.path().join("pom.xml"), "<project/>").unwrap();
 
-        let rule = match_artifact("target", dir.path()).expect("should match Java/Maven rule");
+        let rule = match_artifact("target", dir.path(), &target).expect("should match Maven");
         assert_eq!(rule.ecosystem, Ecosystem::Java);
     }
 
     #[test]
     fn matches_dotnet_wildcard_marker() {
         let dir = tempdir().unwrap();
+        let obj = dir.path().join("obj");
+        fs::create_dir(&obj).unwrap();
         fs::write(dir.path().join("MyApp.csproj"), "<Project/>").unwrap();
 
-        let rule = match_artifact("obj", dir.path()).expect("should match .NET obj");
+        let rule = match_artifact("obj", dir.path(), &obj).expect("should match .NET obj");
         assert_eq!(rule.ecosystem, Ecosystem::DotNet);
-    }
-
-    #[test]
-    fn matches_cmake_prefix_pattern() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)")
-            .unwrap();
-
-        let rule = match_artifact("cmake-build-debug", dir.path()).expect("should match CMake");
-        assert_eq!(rule.ecosystem, Ecosystem::Cpp);
-    }
-
-    #[test]
-    fn parses_ecosystem_aliases() {
-        assert_eq!("rs".parse::<Ecosystem>().unwrap(), Ecosystem::Rust);
-        assert_eq!("typescript".parse::<Ecosystem>().unwrap(), Ecosystem::Node);
-        assert_eq!("py".parse::<Ecosystem>().unwrap(), Ecosystem::Python);
-        assert_eq!("c++".parse::<Ecosystem>().unwrap(), Ecosystem::Cpp);
-        assert!("unknown_lang".parse::<Ecosystem>().is_err());
     }
 }

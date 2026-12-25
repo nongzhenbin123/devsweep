@@ -8,8 +8,8 @@ use std::path::PathBuf;
 #[command(
     name = "devsweep",
     version,
-    about = "Blazing-fast, safe CLI & TUI cleaner for multi-language build artifacts",
-    long_about = "devsweep discovers and cleans heavy build caches (target/, node_modules/, .venv/, build/, etc.)\nacross multi-language workspaces.\n\nRun without a subcommand to launch the interactive TUI.\nBy default, removed directories are moved to your OS Trash / Recycle Bin."
+    about = "Fast, safe CLI & TUI cleaner for multi-language build artifacts",
+    long_about = "devsweep discovers and cleans heavy build caches (target/, node_modules/, .venv/, etc.)\nacross multi-language workspaces.\n\nRun without a subcommand to launch the non-blocking interactive TUI.\nBy default, directories are moved to your OS Trash / Recycle Bin (disk space is reclaimed once Trash is emptied)."
 )]
 pub struct Cli {
     /// Directories to scan when launching the interactive TUI directly.
@@ -33,7 +33,7 @@ pub struct FilterArgs {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, default_value = "0", global = true)]
     pub min_size: u64,
 
-    /// Only include projects idle for at least this duration (e.g. 30d, 2w, 90).
+    /// Only include projects whose source/git activity is at least this old (e.g. 30d, 2w, 90).
     #[arg(long, value_name = "DURATION", value_parser = parse_days, global = true)]
     pub older_than: Option<u64>,
 
@@ -69,7 +69,11 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Skip confirmation prompt.
+        /// Include caution directories such as dist/ and build/ (skipped by default).
+        #[arg(long)]
+        include_caution: bool,
+
+        /// Skip confirmation prompt (still requires explicit --permanent for permanent delete).
         #[arg(short = 'y', long)]
         yes: bool,
 
@@ -189,7 +193,10 @@ mod tests {
         assert_eq!(parse_size("512B").unwrap(), 512);
         assert_eq!(parse_size("2KB").unwrap(), 2048);
         assert_eq!(parse_size("10MB").unwrap(), 10 * 1024 * 1024);
-        assert_eq!(parse_size("1.5GB").unwrap(), (1.5 * 1024.0 * 1024.0 * 1024.0) as u64);
+        assert_eq!(
+            parse_size("1.5GB").unwrap(),
+            (1.5 * 1024.0 * 1024.0 * 1024.0) as u64
+        );
         assert!(parse_size("10XB").is_err());
         assert!(parse_size("-5MB").is_err());
     }

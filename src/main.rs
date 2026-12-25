@@ -2,8 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use devsweep::cleaner::{clean_entries, DeleteMode};
 use devsweep::cli::{Cli, Commands};
-use devsweep::rules::BUILTIN_RULES;
-use devsweep::scanner::{scan, ScanReport};
+use devsweep::rules::{RiskLevel, BUILTIN_RULES};
+use devsweep::scanner::{scan, ArtifactEntry, ScanReport};
 use humansize::{format_size, BINARY};
 use std::io::{self, IsTerminal, Write};
 
@@ -29,35 +29,54 @@ fn main() -> Result<()> {
         Some(Commands::Clean {
             paths,
             dry_run,
+            include_caution,
             yes,
             json,
         }) => {
             let options = cli.build_scan_options(paths);
             let report = scan(&options);
 
-            if report.entries.is_empty() {
+            let (targets, skipped_caution): (Vec<ArtifactEntry>, Vec<ArtifactEntry>) = report
+                .entries
+                .iter()
+                .cloned()
+                .partition(|e| *include_caution || e.risk == RiskLevel::Safe);
+
+            if targets.is_empty() {
                 if *json {
                     let clean_report = clean_entries(&[], delete_mode, *dry_run);
                     println!("{}", serde_json::to_string_pretty(&clean_report)?);
+                } else if !skipped_caution.is_empty() {
+                    println!(
+                        "No safe build artifacts found ({} caution director{} like dist/build skipped; pass --include-caution to include).",
+                        skipped_caution.len(),
+                        if skipped_caution.len() == 1 { "y" } else { "ies" }
+                    );
                 } else {
                     println!("No cleanable build artifacts found.");
                 }
                 return Ok(());
             }
 
+            let target_bytes: u64 = targets.iter().map(|e| e.size_bytes).sum();
+
             if !*json {
-                print_scan_table(&report);
+                print_entries_table(&targets);
+                if !skipped_caution.is_empty() {
+                    println!(
+                        "Note: Skipped {} caution director{} (dist/build). Pass --include-caution to include them.",
+                        skipped_caution.len(),
+                        if skipped_caution.len() == 1 { "y" } else { "ies" }
+                    );
+                }
             }
 
-            if !*dry_run
-                && !*yes
-                && !prompt_confirm(report.entries.len(), report.total_size_bytes, delete_mode)?
-            {
+            if !*dry_run && !*yes && !prompt_confirm(targets.len(), target_bytes, delete_mode)? {
                 println!("Cancelled.");
                 return Ok(());
             }
 
-            let clean_report = clean_entries(&report.entries, delete_mode, *dry_run);
+            let clean_report = clean_entries(&targets, delete_mode, *dry_run);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&clean_report)?);
             } else {
@@ -67,12 +86,11 @@ fn main() -> Result<()> {
         }
         None => {
             let options = cli.build_scan_options(&[]);
-            let report = scan(&options);
-
             if io::stdout().is_terminal() && io::stdin().is_terminal() {
-                devsweep::tui::run(options, delete_mode, report)
+                // Non-blocking TUI: launches immediately and streams scan results from a background thread.
+                devsweep::tui::run(options, delete_mode)
             } else {
-                // Gracefully fall back to table output when stdout/stdin is piped.
+                let report = scan(&options);
                 print_scan_table(&report);
                 Ok(())
             }
@@ -82,16 +100,21 @@ fn main() -> Result<()> {
 
 fn print_rules() {
     println!(
-        "{:<8} {:<16} {:<36} {}",
-        "LANG", "ARTIFACT DIR", "REQUIRED SIBLING MARKER(S)", "DESCRIPTION"
+        "{:<8} {:<15} {:<8} {:<44} DESCRIPTION",
+        "LANG", "ARTIFACT DIR", "RISK", "REQUIRED MARKER(S)"
     );
-    println!("{}", "-".repeat(88));
+    println!("{}", "-".repeat(108));
     for rule in BUILTIN_RULES {
+        let risk = match rule.risk {
+            RiskLevel::Safe => "safe",
+            RiskLevel::Caution => "caution",
+        };
         println!(
-            "{:<8} {:<16} {:<36} {}",
+            "{:<8} {:<15} {:<8} {:<44} {}",
             rule.ecosystem.display_name(),
             rule.dir_pattern,
-            rule.markers.join(", "),
+            risk,
+            truncate(&rule.marker_summary(), 44),
             rule.description
         );
     }
@@ -106,57 +129,121 @@ fn print_scan_table(report: &ScanReport) {
         return;
     }
 
-    println!(
-        "{:<8} {:<22} {:<16} {:>11} {:>6}  {}",
-        "LANG", "PROJECT", "ARTIFACT", "SIZE", "IDLE", "PATH"
-    );
-    println!("{}", "-".repeat(96));
+    print_entries_table(&report.entries);
 
-    for entry in &report.entries {
+    let mut notes = Vec::new();
+    if report.skipped_git_tracked > 0 {
+        notes.push(format!(
+            "{} git-tracked skipped",
+            report.skipped_git_tracked
+        ));
+    }
+    if report.skipped_symlinks > 0 {
+        notes.push(format!(
+            "{} symlinks/junctions skipped",
+            report.skipped_symlinks
+        ));
+    }
+    if report.skipped_errors > 0 {
+        notes.push(format!(
+            "{} unreadable paths skipped",
+            report.skipped_errors
+        ));
+    }
+
+    let suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", notes.join(", "))
+    };
+
+    println!(
+        "Total: {} artifact director{}, {} total (scanned in {} ms{})",
+        report.entries.len(),
+        if report.entries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
+        format_size(report.total_size_bytes, BINARY),
+        report.elapsed_ms,
+        suffix
+    );
+}
+
+fn print_entries_table(entries: &[ArtifactEntry]) {
+    println!(
+        "{:<8} {:<22} {:<18} {:>11} {:>6}  PATH",
+        "LANG", "PROJECT", "ARTIFACT", "SIZE", "IDLE"
+    );
+    println!("{}", "-".repeat(98));
+
+    for entry in entries {
+        let artifact = match entry.risk {
+            RiskLevel::Safe => entry.artifact_name.clone(),
+            RiskLevel::Caution => format!("{} [!]", entry.artifact_name),
+        };
         println!(
-            "{:<8} {:<22} {:<16} {:>11} {:>5}d  {}",
+            "{:<8} {:<22} {:<18} {:>11} {:>5}d  {}",
             entry.ecosystem.display_name(),
             truncate(&entry.project_name, 22),
-            truncate(&entry.artifact_name, 16),
+            truncate(&artifact, 18),
             format_size(entry.size_bytes, BINARY),
             entry.age_days,
             entry.path.display()
         );
     }
-
-    println!("{}", "-".repeat(96));
-    println!(
-        "Total: {} artifact director{}, {} reclaimable (scanned in {} ms{})",
-        report.entries.len(),
-        if report.entries.len() == 1 { "y" } else { "ies" },
-        format_size(report.total_size_bytes, BINARY),
-        report.elapsed_ms,
-        if report.skipped_errors > 0 {
-            format!(", {} unreadable paths skipped", report.skipped_errors)
-        } else {
-            String::new()
-        }
-    );
+    println!("{}", "-".repeat(98));
 }
 
 fn print_clean_summary(report: &devsweep::cleaner::CleanReport) {
-    let prefix = if report.dry_run {
-        "[DRY RUN] Would clean"
+    let plural = if report.removed.len() == 1 {
+        "y"
     } else {
-        "Cleaned"
+        "ies"
     };
 
-    println!(
-        "{} {} director{} ({}) via {}.",
-        prefix,
-        report.removed.len(),
-        if report.removed.len() == 1 { "y" } else { "ies" },
-        format_size(report.freed_bytes, BINARY),
-        report.mode.label()
-    );
+    match (report.dry_run, report.mode) {
+        (true, DeleteMode::Trash) => {
+            println!(
+                "[DRY RUN] Would move {} director{} ({}) to Trash (disk space is reclaimed once Trash is emptied).",
+                report.removed.len(),
+                plural,
+                format_size(report.moved_to_trash_bytes, BINARY)
+            );
+        }
+        (true, DeleteMode::Permanent) => {
+            println!(
+                "[DRY RUN] Would permanently delete {} director{} and free {} on disk.",
+                report.removed.len(),
+                plural,
+                format_size(report.freed_bytes, BINARY)
+            );
+        }
+        (false, DeleteMode::Trash) => {
+            println!(
+                "Moved {} director{} ({}) to Trash. Empty your Trash / Recycle Bin to reclaim disk space.",
+                report.removed.len(),
+                plural,
+                format_size(report.moved_to_trash_bytes, BINARY)
+            );
+        }
+        (false, DeleteMode::Permanent) => {
+            println!(
+                "Permanently deleted {} director{}, freed {} on disk.",
+                report.removed.len(),
+                plural,
+                format_size(report.freed_bytes, BINARY)
+            );
+        }
+    }
 
     if !report.failed.is_empty() {
-        eprintln!("\nFailed to remove {} director{}:", report.failed.len(), if report.failed.len() == 1 { "y" } else { "ies" });
+        eprintln!(
+            "\nFailed to remove {} director{}:",
+            report.failed.len(),
+            if report.failed.len() == 1 { "y" } else { "ies" }
+        );
         for failure in &report.failed {
             eprintln!("  - {}: {}", failure.path.display(), failure.error);
         }
@@ -164,19 +251,34 @@ fn print_clean_summary(report: &devsweep::cleaner::CleanReport) {
 }
 
 fn prompt_confirm(count: usize, bytes: u64, mode: DeleteMode) -> Result<bool> {
-    print!(
-        "\nProceed to remove {} director{} ({}) via {}? [y/N] ",
-        count,
-        if count == 1 { "y" } else { "ies" },
-        format_size(bytes, BINARY),
-        mode.label()
-    );
-    io::stdout().flush()?;
-
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(matches!(answer.as_str(), "y" | "yes"))
+    let plural = if count == 1 { "y" } else { "ies" };
+    match mode {
+        DeleteMode::Trash => {
+            print!(
+                "\nMove {} director{} ({}) to Trash? (Disk space is freed after emptying Trash) [y/N] ",
+                count,
+                plural,
+                format_size(bytes, BINARY)
+            );
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            let answer = line.trim().to_ascii_lowercase();
+            Ok(matches!(answer.as_str(), "y" | "yes"))
+        }
+        DeleteMode::Permanent => {
+            print!(
+                "\nWARNING: Permanently delete {} director{} ({})? This CANNOT be undone!\nType DELETE to confirm: ",
+                count,
+                plural,
+                format_size(bytes, BINARY)
+            );
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            Ok(line.trim().eq_ignore_ascii_case("DELETE"))
+        }
+    }
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

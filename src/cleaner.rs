@@ -1,23 +1,26 @@
+use crate::rules::match_artifact;
+use crate::safety::{has_git_tracked_files, is_symlink_or_junction};
 use crate::scanner::ArtifactEntry;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// How matched artifact directories should be removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeleteMode {
     /// Move directories to the OS Trash / Recycle Bin (default, safest).
+    /// Note: disk space is only reclaimed once the Trash / Recycle Bin is emptied.
     Trash,
-    /// Permanently delete directories using `remove_dir_all`.
+    /// Permanently delete directories using `remove_dir_all`, immediately freeing disk space.
     Permanent,
 }
 
 impl DeleteMode {
     pub fn label(self) -> &'static str {
         match self {
-            DeleteMode::Trash => "Trash (Recycle Bin)",
+            DeleteMode::Trash => "Move to Trash",
             DeleteMode::Permanent => "Permanent Delete",
         }
     }
@@ -33,55 +36,92 @@ pub struct CleanFailure {
 pub struct CleanReport {
     pub removed: Vec<PathBuf>,
     pub failed: Vec<CleanFailure>,
+    /// Bytes moved to the OS Trash / Recycle Bin (not yet freed on disk until Trash is emptied).
+    pub moved_to_trash_bytes: u64,
+    /// Bytes permanently deleted and immediately freed on disk.
     pub freed_bytes: u64,
     pub dry_run: bool,
     pub mode: DeleteMode,
 }
 
-/// Performs safety checks before removing any directory.
-pub fn validate_safe_target(path: &Path) -> Result<()> {
+/// Re-validates every safety invariant right before deleting a target directory:
+/// 1. Target is NOT a symlink or Windows junction/reparse point.
+/// 2. Target exists, is a directory, and is not a filesystem root.
+/// 3. Project markers still verify at deletion time (prevents TOCTOU mistakes).
+/// 4. Target does NOT contain any Git-tracked files (fail-closed on git error).
+pub fn validate_before_delete(entry: &ArtifactEntry) -> Result<()> {
+    let path = &entry.path;
+
+    if is_symlink_or_junction(path) {
+        bail!("refusing to delete symlink or junction");
+    }
+
     if !path.exists() {
         bail!("path no longer exists");
     }
+
     if !path.is_dir() {
         bail!("path is not a directory");
     }
-    if path.parent().is_none() {
+
+    let Some(parent) = path.parent() else {
         bail!("refusing to delete a filesystem root");
+    };
+
+    let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+        bail!("invalid directory name");
+    };
+
+    if match_artifact(dir_name, parent, path).is_none() {
+        bail!("project marker check no longer matches at deletion time");
     }
-    Ok(())
+
+    match has_git_tracked_files(path) {
+        Ok(true) => bail!("refusing to delete directory containing Git-tracked files"),
+        Err(err) => bail!("cannot verify Git tracking status safely: {err}"),
+        Ok(false) => Ok(()),
+    }
+}
+
+/// Removes a single verified artifact directory and returns its byte size on success.
+pub fn clean_single_entry(entry: &ArtifactEntry, mode: DeleteMode, dry_run: bool) -> Result<u64> {
+    validate_before_delete(entry)?;
+
+    if dry_run {
+        return Ok(entry.size_bytes);
+    }
+
+    match mode {
+        DeleteMode::Trash => move_to_trash_safely(&entry.path)?,
+        DeleteMode::Permanent => {
+            fs::remove_dir_all(&entry.path).with_context(|| {
+                format!("failed to permanently delete '{}'", entry.path.display())
+            })?;
+        }
+    }
+
+    Ok(entry.size_bytes)
 }
 
 /// Removes the given artifact entries using the requested deletion mode.
 pub fn clean_entries(entries: &[ArtifactEntry], mode: DeleteMode, dry_run: bool) -> CleanReport {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
+    let mut moved_to_trash_bytes: u64 = 0;
     let mut freed_bytes: u64 = 0;
 
     for entry in entries {
-        if dry_run {
-            removed.push(entry.path.clone());
-            freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
-            continue;
-        }
-
-        if let Err(err) = validate_safe_target(&entry.path) {
-            failed.push(CleanFailure {
-                path: entry.path.clone(),
-                error: err.to_string(),
-            });
-            continue;
-        }
-
-        let res = match mode {
-            DeleteMode::Trash => trash::delete(&entry.path).map_err(|e| anyhow::anyhow!(e)),
-            DeleteMode::Permanent => fs::remove_dir_all(&entry.path).map_err(Into::into),
-        };
-
-        match res {
-            Ok(()) => {
+        match clean_single_entry(entry, mode, dry_run) {
+            Ok(bytes) => {
                 removed.push(entry.path.clone());
-                freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
+                match mode {
+                    DeleteMode::Trash => {
+                        moved_to_trash_bytes = moved_to_trash_bytes.saturating_add(bytes);
+                    }
+                    DeleteMode::Permanent => {
+                        freed_bytes = freed_bytes.saturating_add(bytes);
+                    }
+                }
             }
             Err(err) => {
                 failed.push(CleanFailure {
@@ -95,61 +135,93 @@ pub fn clean_entries(entries: &[ArtifactEntry], mode: DeleteMode, dry_run: bool)
     CleanReport {
         removed,
         failed,
+        moved_to_trash_bytes,
         freed_bytes,
         dry_run,
         mode,
     }
 }
 
+/// Moves a directory to the OS Trash / Recycle Bin.
+///
+/// On Windows, `trash` 5.x uses `IFileOperation` and returns an error (e.g.
+/// `the item is too large for the Recycle Bin`) instead of silently falling back
+/// to permanent deletion when a directory exceeds Recycle Bin capacity.
+fn move_to_trash_safely(path: &std::path::Path) -> Result<()> {
+    trash::delete(path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to move to Trash/Recycle Bin (if the directory exceeds Recycle Bin capacity, use --permanent or Shift+D explicitly): {e}"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Ecosystem;
+    use crate::rules::{Ecosystem, RiskLevel};
     use tempfile::tempdir;
 
-    fn sample_entry(path: PathBuf, size: u64) -> ArtifactEntry {
+    fn sample_rust_entry(project_root: &std::path::Path, size: u64) -> ArtifactEntry {
         ArtifactEntry {
-            project_root: path.parent().unwrap().to_path_buf(),
+            path: project_root.join("target"),
+            project_root: project_root.to_path_buf(),
             project_name: "demo".to_string(),
             artifact_name: "target".to_string(),
             ecosystem: Ecosystem::Rust,
+            risk: RiskLevel::Safe,
             description: "Cargo build artifacts".to_string(),
             size_bytes: size,
             file_count: 1,
             age_days: 10,
-            path,
         }
     }
 
     #[test]
-    fn dry_run_does_not_delete_files() {
+    fn dry_run_validates_and_does_not_delete_files() {
         let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"").unwrap();
         let target = dir.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("a.bin"), vec![0u8; 1024]).unwrap();
 
-        let report = clean_entries(&[sample_entry(target.clone(), 1024)], DeleteMode::Permanent, true);
+        let entry = sample_rust_entry(dir.path(), 1024);
+        let report = clean_entries(&[entry], DeleteMode::Permanent, true);
         assert!(target.exists());
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.freed_bytes, 1024);
+        assert_eq!(report.moved_to_trash_bytes, 0);
         assert!(report.failed.is_empty());
     }
 
     #[test]
-    fn permanent_delete_removes_directory() {
+    fn refuses_delete_if_marker_disappeared_before_delete() {
         let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("a.bin"), vec![0u8; 1024]).unwrap();
+        // Note: Cargo.toml is intentionally missing!
+
+        let entry = sample_rust_entry(dir.path(), 1024);
+        let report = clean_entries(&[entry], DeleteMode::Permanent, false);
+        assert!(target.exists(), "must NOT delete target without Cargo.toml");
+        assert!(report.removed.is_empty());
+        assert_eq!(report.failed.len(), 1);
+    }
+
+    #[test]
+    fn permanent_delete_removes_verified_temp_directory() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"").unwrap();
         let target = dir.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("a.bin"), vec![0u8; 2048]).unwrap();
 
-        let report = clean_entries(
-            &[sample_entry(target.clone(), 2048)],
-            DeleteMode::Permanent,
-            false,
-        );
+        let entry = sample_rust_entry(dir.path(), 2048);
+        let report = clean_entries(&[entry], DeleteMode::Permanent, false);
         assert!(!target.exists());
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.freed_bytes, 2048);
+        assert_eq!(report.moved_to_trash_bytes, 0);
         assert!(report.failed.is_empty());
     }
 }
