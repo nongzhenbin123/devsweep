@@ -22,11 +22,12 @@ fn ignores_unmarked_directories_and_cleans_only_verified_temp_artifacts() {
     .unwrap();
     fs::write(rust_dir.join("target/release/app"), vec![1u8; 8192]).unwrap();
 
-    // 2. Valid Node project (node_modules + sibling package.json, plus caution dist/)
+    // 2. Valid Node project (node_modules + sibling package.json + lockfile, plus caution dist/)
     let node_dir = workspace.path().join("web-app");
     fs::create_dir_all(node_dir.join("node_modules/left-pad")).unwrap();
     fs::create_dir_all(node_dir.join("dist")).unwrap();
     fs::write(node_dir.join("package.json"), "{\"name\":\"web-app\"}").unwrap();
+    fs::write(node_dir.join("package-lock.json"), "{}").unwrap();
     fs::write(
         node_dir.join("node_modules/left-pad/index.js"),
         vec![2u8; 4096],
@@ -490,6 +491,229 @@ fn treats_indeterminate_activity_as_recently_active() {
 fn set_mtime(path: &Path, time: std::time::SystemTime) {
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
+}
+
+#[test]
+fn source_activity_only_skips_marker_verified_artifacts() {
+    use std::time::{Duration, SystemTime};
+
+    let workspace = tempdir().expect("create temp workspace");
+    let sixty_days_ago = SystemTime::now() - Duration::from_secs(60 * 86_400);
+
+    // 1. Rust project whose fresh edit is inside `src/bin/` (NO .NET marker in `src/`!)
+    let bin_proj = workspace.path().join("rust-with-src-bin");
+    fs::create_dir_all(bin_proj.join("target")).unwrap();
+    fs::create_dir_all(bin_proj.join("src/bin")).unwrap();
+    let p1_cargo = bin_proj.join("Cargo.toml");
+    let p1_main = bin_proj.join("src/main.rs");
+    let p1_art = bin_proj.join("target/out.bin");
+    fs::write(&p1_cargo, "[package]\nname = \"bin-proj\"\n").unwrap();
+    fs::write(&p1_main, "fn main() {}\n").unwrap();
+    fs::write(&p1_art, vec![0u8; 1024]).unwrap();
+    set_mtime(&p1_cargo, sixty_days_ago);
+    set_mtime(&p1_main, sixty_days_ago);
+    set_mtime(&p1_art, sixty_days_ago);
+    // Fresh source file inside `src/bin/`
+    fs::write(
+        bin_proj.join("src/bin/tool.rs"),
+        "fn main() { println!(\"fresh\"); }\n",
+    )
+    .unwrap();
+
+    // 2. Rust project whose fresh edit is inside an UNMARKED `scripts/build/` directory
+    let build_proj = workspace.path().join("rust-with-unmarked-build");
+    fs::create_dir_all(build_proj.join("target")).unwrap();
+    fs::create_dir_all(build_proj.join("scripts/build")).unwrap();
+    let p2_cargo = build_proj.join("Cargo.toml");
+    let p2_art = build_proj.join("target/out.bin");
+    fs::write(&p2_cargo, "[package]\nname = \"build-proj\"\n").unwrap();
+    fs::write(&p2_art, vec![0u8; 1024]).unwrap();
+    set_mtime(&p2_cargo, sixty_days_ago);
+    set_mtime(&p2_art, sixty_days_ago);
+    // Fresh file inside unmarked `scripts/build/` (no Gradle/CMake/package.json marker in `scripts/`)
+    fs::write(build_proj.join("scripts/build/gen.rs"), "pub fn gen() {}\n").unwrap();
+
+    // 3. Control: Rust project with old sources and ONLY a fresh file inside verified `target/`
+    let stale_proj = workspace.path().join("rust-stale-only-target-fresh");
+    fs::create_dir_all(stale_proj.join("target")).unwrap();
+    fs::create_dir_all(stale_proj.join("src")).unwrap();
+    let p3_cargo = stale_proj.join("Cargo.toml");
+    let p3_main = stale_proj.join("src/main.rs");
+    fs::write(&p3_cargo, "[package]\nname = \"stale-proj\"\n").unwrap();
+    fs::write(&p3_main, "fn main() {}\n").unwrap();
+    set_mtime(&p3_cargo, sixty_days_ago);
+    set_mtime(&p3_main, sixty_days_ago);
+    // Verified artifact directory `target/` has fresh file — MUST be ignored when computing age!
+    fs::write(stale_proj.join("target/fresh.bin"), vec![0u8; 1024]).unwrap();
+
+    let stale_report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        older_than_days: Some(30),
+        ..Default::default()
+    });
+
+    let stale_names: Vec<&str> = stale_report
+        .entries
+        .iter()
+        .map(|e| e.project_name.as_str())
+        .collect();
+    assert_eq!(
+        stale_names,
+        vec!["rust-stale-only-target-fresh"],
+        "projects with fresh files in src/bin/ or unmarked build/ must NOT be marked stale"
+    );
+}
+
+#[test]
+fn node_modules_without_lockfile_is_caution_and_workspace_inherits_root_lockfile() {
+    let workspace = tempdir().expect("create temp workspace");
+
+    // 1. Standalone Node project WITHOUT any lockfile -> Caution
+    let no_lock = workspace.path().join("no-lock-app");
+    fs::create_dir_all(no_lock.join("node_modules/pkg")).unwrap();
+    fs::write(no_lock.join("package.json"), "{\"name\":\"no-lock\"}").unwrap();
+    fs::write(no_lock.join("node_modules/pkg/index.js"), vec![0u8; 1024]).unwrap();
+
+    // 2. Standalone Node project WITH its own lockfile -> Safe
+    let with_lock = workspace.path().join("locked-app");
+    fs::create_dir_all(with_lock.join("node_modules/pkg")).unwrap();
+    fs::write(with_lock.join("package.json"), "{\"name\":\"locked\"}").unwrap();
+    fs::write(with_lock.join("package-lock.json"), "{}").unwrap();
+    fs::write(with_lock.join("node_modules/pkg/index.js"), vec![0u8; 1024]).unwrap();
+
+    // 3. Monorepo workspace sub-package (no local lockfile, inherits root pnpm-lock.yaml) -> Safe
+    let mono_pnpm = workspace.path().join("mono-pnpm");
+    let sub_web = mono_pnpm.join("packages/web");
+    fs::create_dir_all(sub_web.join("node_modules/pkg")).unwrap();
+    fs::write(mono_pnpm.join("package.json"), "{\"private\":true}").unwrap();
+    fs::write(
+        mono_pnpm.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'packages/*'\n",
+    )
+    .unwrap();
+    fs::write(mono_pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(sub_web.join("package.json"), "{\"name\":\"web\"}").unwrap();
+    fs::write(sub_web.join("node_modules/pkg/index.js"), vec![0u8; 1024]).unwrap();
+
+    // 4. Monorepo workspace sub-package (inherits root yarn.lock via root package.json) -> Safe
+    let mono_yarn = workspace.path().join("mono-yarn");
+    let sub_admin = mono_yarn.join("apps/admin");
+    fs::create_dir_all(sub_admin.join("node_modules/pkg")).unwrap();
+    fs::write(
+        mono_yarn.join("package.json"),
+        "{\"private\":true,\"workspaces\":[\"apps/*\"]}",
+    )
+    .unwrap();
+    fs::write(mono_yarn.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    fs::write(sub_admin.join("package.json"), "{\"name\":\"admin\"}").unwrap();
+    fs::write(sub_admin.join("node_modules/pkg/index.js"), vec![0u8; 1024]).unwrap();
+
+    let report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        ..Default::default()
+    });
+
+    assert_eq!(report.entries.len(), 4);
+    let risk_for = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.project_name == name)
+            .unwrap_or_else(|| panic!("missing entry for {name}"))
+            .risk
+    };
+
+    assert_eq!(
+        risk_for("no-lock-app"),
+        RiskLevel::Caution,
+        "node_modules without lockfile must be marked Caution"
+    );
+    assert_eq!(risk_for("locked-app"), RiskLevel::Safe);
+    assert_eq!(
+        risk_for("web"),
+        RiskLevel::Safe,
+        "workspace sub-package should inherit root pnpm-lock.yaml"
+    );
+    assert_eq!(
+        risk_for("admin"),
+        RiskLevel::Safe,
+        "workspace sub-package should inherit root yarn.lock"
+    );
+}
+
+#[test]
+fn trash_mode_moves_temp_artifact_to_recycle_bin() {
+    let workspace = tempdir().expect("create temp workspace");
+    let proj = workspace.path().join("trash-test-rust");
+    let target = proj.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"trash-test\"\n",
+    )
+    .unwrap();
+    fs::write(target.join("artifact.bin"), vec![42u8; 4096]).unwrap();
+
+    let report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        ..Default::default()
+    });
+    assert_eq!(report.entries.len(), 1);
+
+    let clean_report = clean_entries(&report.entries, DeleteMode::Trash, false);
+    assert!(
+        clean_report.failed.is_empty(),
+        "trash mode should succeed on temp directory, errors: {:?}",
+        clean_report.failed
+    );
+    assert_eq!(clean_report.removed.len(), 1);
+    assert_eq!(clean_report.moved_to_trash_bytes, 4096);
+    assert_eq!(clean_report.freed_bytes, 0);
+    assert!(
+        !target.exists(),
+        "target directory should have been moved out"
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let expected = fs::canonicalize(&proj)
+            .unwrap_or_else(|_| proj.clone())
+            .join("target");
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+        };
+        let expected_norm = norm(&expected);
+
+        let items = trash::os_limited::list().expect("list Windows Recycle Bin");
+        let matched: Vec<_> = items
+            .into_iter()
+            .filter(|item| norm(&item.original_path()) == expected_norm)
+            .collect();
+        assert!(
+            !matched.is_empty(),
+            "moved temp target should appear in Windows Recycle Bin (expected {expected_norm})"
+        );
+
+        // Clean up only the temporary item created by this test so we don't pollute Recycle Bin.
+        let _ = trash::os_limited::purge_all(matched);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let expected = fs::canonicalize(&proj)
+            .unwrap_or_else(|_| proj.clone())
+            .join("target");
+        if let Ok(items) = trash::os_limited::list() {
+            let matched: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.original_path() == expected)
+                .collect();
+            if !matched.is_empty() {
+                let _ = trash::os_limited::purge_all(matched);
+            }
+        }
+    }
 }
 
 fn create_dir_link(target: &Path, link: &Path) -> bool {

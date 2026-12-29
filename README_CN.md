@@ -10,7 +10,7 @@
 
 1. **靠项目标记识别，绝不只看目录名**：
    - `target/`：必须同级存在 `Cargo.toml` 或 `pom.xml`。
-   - `node_modules/`：必须同级存在 `package.json`。
+   - `node_modules/`：必须同级存在 `package.json`；若项目目录及所属 workspace 根目录均无 lockfile，则标记为谨慎项（`[!]`）。
    - `.venv/` / `venv/`：必须**目录内部**存在 `pyvenv.cfg`。
    - `dist/`、`build/`：标记为谨慎项（`[!]`），**默认不参与全选或默认 CLI 清理**（防止误删手写或已提交产物）。
 2. **多层防误删护栏**：

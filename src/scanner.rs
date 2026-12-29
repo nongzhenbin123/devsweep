@@ -1,5 +1,5 @@
 use crate::rules::{
-    is_known_artifact_dir_name, match_artifact, should_skip_dir, Ecosystem, RiskLevel,
+    effective_risk_and_description, match_artifact, should_skip_dir, Ecosystem, RiskLevel,
 };
 use crate::safety::{
     detect_home_dir, find_nested_git_metadata, has_git_tracked_files, is_home_app_dir,
@@ -349,14 +349,16 @@ pub fn scan_streaming(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| parent.display().to_string());
 
+            let (risk, description) = effective_risk_and_description(rule, parent);
+
             let artifact_entry = ArtifactEntry {
                 path: entry.path().to_path_buf(),
                 project_root: parent.to_path_buf(),
                 project_name,
                 artifact_name: dir_name.to_string(),
                 ecosystem: rule.ecosystem,
-                risk: rule.risk,
-                description: rule.description.to_string(),
+                risk,
+                description: description.to_string(),
                 size_bytes,
                 file_count,
                 age_days,
@@ -470,7 +472,11 @@ fn latest_source_mtime(project_root: &Path) -> SourceActivity {
 
         if entry.file_type().is_dir() {
             if let Some(name) = entry.file_name().to_str() {
-                if should_skip_dir(name) || is_known_artifact_dir_name(name) {
+                let is_verified_artifact = entry
+                    .path()
+                    .parent()
+                    .is_some_and(|p| match_artifact(name, p, entry.path()).is_some());
+                if should_skip_dir(name) || is_verified_artifact {
                     it.skip_current_dir();
                     continue;
                 }

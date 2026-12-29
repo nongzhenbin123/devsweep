@@ -1,7 +1,28 @@
+use crate::safety::{detect_home_dir, find_git_repo_root, same_path};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
+
+const NODE_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "deno.lock",
+];
+
+const NODE_WORKSPACE_MARKERS: &[&str] = &[
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pnpm-workspace.yml",
+    "lerna.json",
+    "turbo.json",
+    "nx.json",
+    "rush.json",
+];
 
 /// Supported programming language / build ecosystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -450,12 +471,71 @@ pub fn match_artifact(
         .find(|rule| rule.matches(dir_name, parent_dir, artifact_dir))
 }
 
-/// Returns `true` if `dir_name` matches any known artifact directory pattern (used when
-/// skipping build directories while computing source-code last-modified timestamps).
-pub fn is_known_artifact_dir_name(dir_name: &str) -> bool {
-    BUILTIN_RULES
+/// Returns `true` if `dir` directly contains a Node.js package manager lockfile.
+fn has_node_lockfile(dir: &Path) -> bool {
+    NODE_LOCKFILES
         .iter()
-        .any(|rule| rule.matches_dir_name(dir_name))
+        .any(|lockfile| dir.join(lockfile).is_file())
+}
+
+/// Returns `true` if `dir` looks like a Node.js project or monorepo workspace root.
+fn has_node_workspace_marker(dir: &Path) -> bool {
+    NODE_WORKSPACE_MARKERS
+        .iter()
+        .any(|marker| dir.join(marker).is_file())
+}
+
+/// Returns `true` if `project_root` has a Node.js lockfile locally, or is a workspace
+/// sub-package whose enclosing workspace root (bounded by the Git repo root or below
+/// the user's home directory) contains a lockfile.
+pub fn has_node_lockfile_in_project_or_workspace(project_root: &Path) -> bool {
+    if has_node_lockfile(project_root) {
+        return true;
+    }
+
+    let git_root = find_git_repo_root(project_root);
+    let home_dir = detect_home_dir();
+
+    let mut current = project_root.parent();
+    while let Some(anc) = current {
+        // Without a Git boundary, do not walk into or above the user's home directory.
+        if git_root.is_none() && home_dir.as_deref().is_some_and(|h| same_path(anc, h)) {
+            break;
+        }
+
+        if has_node_lockfile(anc) && has_node_workspace_marker(anc) {
+            return true;
+        }
+
+        if git_root.as_deref().is_some_and(|g| same_path(anc, g)) {
+            break;
+        }
+
+        current = anc.parent();
+    }
+
+    false
+}
+
+/// Computes the effective risk level and description for a matched artifact directory.
+///
+/// Specifically, `node_modules/` without a lockfile in the project or enclosing workspace
+/// root is downgraded to `RiskLevel::Caution`.
+pub fn effective_risk_and_description(
+    rule: &ArtifactRule,
+    project_root: &Path,
+) -> (RiskLevel, &'static str) {
+    if rule.ecosystem == Ecosystem::Node
+        && rule.dir_pattern == "node_modules"
+        && !has_node_lockfile_in_project_or_workspace(project_root)
+    {
+        return (
+            RiskLevel::Caution,
+            "Node.js dependencies (no lockfile found; review before deleting)",
+        );
+    }
+
+    (rule.risk, rule.description)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "devsweep"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "A fast, safe, cross-platform CLI & TUI tool to find and clean build artifacts across multi-language projects."
 license = "MIT"

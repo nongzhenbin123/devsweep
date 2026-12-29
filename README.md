@@ -8,7 +8,7 @@ English | [简体中文](README_CN.md)
 
 1. **Project-Marker Verification (Never Name-Only)**:
    - `target/` is only matched when a sibling `Cargo.toml` or `pom.xml` exists.
-   - `node_modules/` is only matched when a sibling `package.json` exists.
+   - `node_modules/` is only matched when a sibling `package.json` exists; if no lockfile is found in the project or enclosing workspace root, it is marked as **Caution (`[!]`)**.
    - `.venv/` / `venv/` is only matched when `pyvenv.cfg` exists **inside** the directory.
    - `dist/` and `build/` are marked as **Caution (`[!]`)** and are **never bulk-selected** by default (`a` in TUI and `devsweep clean` skip them unless explicitly selected or `--include-caution` is passed).
 2. **Defense in Depth Before Deletion**:
