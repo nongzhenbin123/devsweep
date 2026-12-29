@@ -13,17 +13,18 @@ English | [简体中文](README_CN.md)
    - `dist/` and `build/` are marked as **Caution (`[!]`)** and are **never bulk-selected** by default (`a` in TUI and `devsweep clean` skip them unless explicitly selected or `--include-caution` is passed).
 2. **Defense in Depth Before Deletion**:
    - Never follows symlinks or Windows NTFS junctions / reparse points.
-   - Skips any directory containing **Git-tracked files** (verified via `git ls-files`).
-   - Re-verifies markers, symlink/junction status, and Git tracking right before deleting.
+   - Skips well-known application directories directly under your home directory by default (`.cursor`, `.vscode-server`, `.antigravity`, `.nvm`, `AppData`, etc.; opt in with `--include-home-app-dirs`).
+   - Skips any artifact directory containing **nested `.git` metadata** (directory or file at any depth) or **Git-tracked files** (`git ls-files`), and explains why it was skipped.
+   - Re-verifies markers, symlink/junction status, nested `.git` metadata, and Git tracking right before deleting.
    - Traverses with `walkdir` directly (never silently hides `.venv/` or `.gitignore`-d build folders).
 3. **Honest Trash vs. Permanent Delete**:
    - **Move to Trash (default)** does *not* free disk space until you empty the Trash / Recycle Bin. Both CLI and TUI strictly separate **Moved to Trash** from **Permanently Freed**.
-   - On Windows, uses `IFileOperation` to avoid silently falling back to permanent deletion when a directory exceeds Recycle Bin capacity.
+   - On Windows, uses `trash >= 5.4.2` which calls `ITransferSource::RecycleItem` (not `IFileOperation::DeleteItem`, which can silently delete permanently or block on a modal dialog when recycling fails). If an item cannot be recycled (e.g. exceeds Recycle Bin capacity), it is left in place and an error is returned.
    - **Permanent Delete** requires explicit opt-in (`--permanent` or `D` in TUI) and typing `DELETE` to confirm.
 4. **Non-Blocking Streaming TUI**:
    - Scanning and deletion run in background threads, streaming results to `ratatui` over channels so the UI stays responsive even on large workspaces or huge `node_modules/`.
 5. **Accurate Project Activity Age**:
-   - Idle age is computed from **source files and the latest Git commit**, never from build directory timestamps.
+   - Idle age is computed from **all project source files (no depth or sample cap) and the latest Git commit**, never from build directory timestamps. When activity cannot be reliably determined, the project is conservatively treated as recently active (`0d`).
 
 ## Supported Ecosystems
 

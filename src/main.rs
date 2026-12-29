@@ -126,16 +126,24 @@ fn print_scan_table(report: &ScanReport) {
             "No cleanable build artifacts found (scanned in {} ms).",
             report.elapsed_ms
         );
-        return;
+    } else {
+        print_entries_table(&report.entries);
     }
 
-    print_entries_table(&report.entries);
-
     let mut notes = Vec::new();
+    if report.skipped_nested_git > 0 {
+        notes.push(format!("{} nested .git skipped", report.skipped_nested_git));
+    }
     if report.skipped_git_tracked > 0 {
         notes.push(format!(
             "{} git-tracked skipped",
             report.skipped_git_tracked
+        ));
+    }
+    if report.skipped_home_app_dirs > 0 {
+        notes.push(format!(
+            "{} home app dirs skipped",
+            report.skipped_home_app_dirs
         ));
     }
     if report.skipped_symlinks > 0 {
@@ -151,24 +159,35 @@ fn print_scan_table(report: &ScanReport) {
         ));
     }
 
-    let suffix = if notes.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", notes.join(", "))
-    };
-
-    println!(
-        "Total: {} artifact director{}, {} total (scanned in {} ms{})",
-        report.entries.len(),
-        if report.entries.len() == 1 {
-            "y"
+    if !report.entries.is_empty() {
+        let suffix = if notes.is_empty() {
+            String::new()
         } else {
-            "ies"
-        },
-        format_size(report.total_size_bytes, BINARY),
-        report.elapsed_ms,
-        suffix
-    );
+            format!(", {}", notes.join(", "))
+        };
+
+        println!(
+            "Total: {} artifact director{}, {} total (scanned in {} ms{})",
+            report.entries.len(),
+            if report.entries.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+            format_size(report.total_size_bytes, BINARY),
+            report.elapsed_ms,
+            suffix
+        );
+    } else if !notes.is_empty() {
+        println!("Protected / skipped: {}", notes.join(", "));
+    }
+
+    if !report.skipped_items.is_empty() {
+        println!("\nSkipped candidate directories for safety:");
+        for item in &report.skipped_items {
+            println!("  - {}: {}", item.path.display(), item.reason);
+        }
+    }
 }
 
 fn print_entries_table(entries: &[ArtifactEntry]) {

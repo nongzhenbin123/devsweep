@@ -248,6 +248,10 @@ impl App {
                         self.entries.push(entry);
                         newly_added = true;
                     }
+                    ScanEvent::Skipped(item) => {
+                        self.status_message =
+                            format!("Skipped {}: {}", item.path.display(), item.reason);
+                    }
                     ScanEvent::Progress { scanned_dirs } => {
                         self.scanned_dirs = scanned_dirs;
                     }
@@ -838,12 +842,31 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(app.sort_by.label(), Style::default().fg(Color::Magenta)),
     ];
 
-    if app.scan_summary.skipped_git_tracked > 0 || app.scan_summary.skipped_symlinks > 0 {
+    let mut protected_parts = Vec::new();
+    if app.scan_summary.skipped_nested_git > 0 {
+        protected_parts.push(format!(
+            "{} nested .git",
+            app.scan_summary.skipped_nested_git
+        ));
+    }
+    if app.scan_summary.skipped_git_tracked > 0 {
+        protected_parts.push(format!(
+            "{} git-tracked",
+            app.scan_summary.skipped_git_tracked
+        ));
+    }
+    if app.scan_summary.skipped_home_app_dirs > 0 {
+        protected_parts.push(format!(
+            "{} app dirs",
+            app.scan_summary.skipped_home_app_dirs
+        ));
+    }
+    if app.scan_summary.skipped_symlinks > 0 {
+        protected_parts.push(format!("{} symlinks", app.scan_summary.skipped_symlinks));
+    }
+    if !protected_parts.is_empty() {
         line2_spans.push(Span::styled(
-            format!(
-                "  |  Protected: {} git-tracked, {} symlinks",
-                app.scan_summary.skipped_git_tracked, app.scan_summary.skipped_symlinks
-            ),
+            format!("  |  Protected: {}", protected_parts.join(", ")),
             Style::default().fg(Color::DarkGray),
         ));
     }

@@ -44,6 +44,11 @@ pub struct FilterArgs {
     /// Maximum directory depth to traverse.
     #[arg(long, value_name = "DEPTH", global = true)]
     pub max_depth: Option<usize>,
+
+    /// Also scan well-known application directories under the user's home directory
+    /// (such as .cursor, .vscode-server, .antigravity, .nvm, AppData).
+    #[arg(long, global = true)]
+    pub include_home_app_dirs: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -110,6 +115,8 @@ impl Cli {
             older_than_days: self.filter.older_than,
             ecosystems: self.filter.ecosystems.clone(),
             max_depth: self.filter.max_depth,
+            include_home_app_dirs: self.filter.include_home_app_dirs,
+            ..Default::default()
         }
     }
 }

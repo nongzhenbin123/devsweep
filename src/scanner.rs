@@ -1,7 +1,10 @@
 use crate::rules::{
     is_known_artifact_dir_name, match_artifact, should_skip_dir, Ecosystem, RiskLevel,
 };
-use crate::safety::{has_git_tracked_files, is_symlink_or_junction, latest_git_commit_time};
+use crate::safety::{
+    detect_home_dir, find_nested_git_metadata, has_git_tracked_files, is_home_app_dir,
+    is_symlink_or_junction, latest_git_commit_time,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -19,6 +22,10 @@ pub struct ScanOptions {
     pub older_than_days: Option<u64>,
     pub ecosystems: Vec<Ecosystem>,
     pub max_depth: Option<usize>,
+    /// Override for user home directory (defaults to system home dir; overridable in tests).
+    pub home_dir: Option<PathBuf>,
+    /// Whether to descend into well-known application directories directly under the home dir.
+    pub include_home_app_dirs: bool,
 }
 
 impl Default for ScanOptions {
@@ -29,6 +36,8 @@ impl Default for ScanOptions {
             older_than_days: None,
             ecosystems: Vec::new(),
             max_depth: None,
+            home_dir: None,
+            include_home_app_dirs: false,
         }
     }
 }
@@ -46,7 +55,15 @@ pub struct ArtifactEntry {
     pub size_bytes: u64,
     pub file_count: u64,
     /// Days since last project source modification or Git commit (never artifact mtime).
+    /// Defaults to `0` (recently active) whenever activity cannot be reliably determined.
     pub age_days: u64,
+}
+
+/// Record explaining why a matched candidate artifact directory was skipped for safety.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedItem {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 /// Aggregate counters emitted when a scan finishes.
@@ -56,6 +73,8 @@ pub struct ScanSummary {
     pub skipped_errors: usize,
     pub skipped_symlinks: usize,
     pub skipped_git_tracked: usize,
+    pub skipped_nested_git: usize,
+    pub skipped_home_app_dirs: usize,
     pub cancelled: bool,
 }
 
@@ -63,6 +82,7 @@ pub struct ScanSummary {
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
     Found(ArtifactEntry),
+    Skipped(SkippedItem),
     Progress { scanned_dirs: usize },
     Finished(ScanSummary),
 }
@@ -71,11 +91,14 @@ pub enum ScanEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanReport {
     pub entries: Vec<ArtifactEntry>,
+    pub skipped_items: Vec<SkippedItem>,
     pub total_size_bytes: u64,
     pub elapsed_ms: u128,
     pub skipped_errors: usize,
     pub skipped_symlinks: usize,
     pub skipped_git_tracked: usize,
+    pub skipped_nested_git: usize,
+    pub skipped_home_app_dirs: usize,
 }
 
 /// Synchronous wrapper around `scan_streaming` for CLI subcommands and tests.
@@ -86,9 +109,12 @@ pub fn scan(options: &ScanOptions) -> ScanReport {
     drop(tx);
 
     let mut entries = Vec::new();
+    let mut skipped_items = Vec::new();
     for event in rx {
-        if let ScanEvent::Found(entry) = event {
-            entries.push(entry);
+        match event {
+            ScanEvent::Found(entry) => entries.push(entry),
+            ScanEvent::Skipped(item) => skipped_items.push(item),
+            ScanEvent::Progress { .. } | ScanEvent::Finished(_) => {}
         }
     }
 
@@ -102,11 +128,14 @@ pub fn scan(options: &ScanOptions) -> ScanReport {
 
     ScanReport {
         entries,
+        skipped_items,
         total_size_bytes,
         elapsed_ms: summary.elapsed_ms,
         skipped_errors: summary.skipped_errors,
         skipped_symlinks: summary.skipped_symlinks,
         skipped_git_tracked: summary.skipped_git_tracked,
+        skipped_nested_git: summary.skipped_nested_git,
+        skipped_home_app_dirs: summary.skipped_home_app_dirs,
     }
 }
 
@@ -115,9 +144,10 @@ pub fn scan(options: &ScanOptions) -> ScanReport {
 ///
 /// Safety guarantees:
 /// - Never follows symlinks or Windows junctions/reparse points.
+/// - Skips well-known application directories under the user's home directory by default.
 /// - Only matches directories whose project markers verify.
 /// - Prunes matched artifact subtrees (never searches inside them for nested projects).
-/// - Skips any directory that contains Git-tracked files.
+/// - Skips any directory that contains Git-tracked files or nested `.git` metadata.
 pub fn scan_streaming(
     options: &ScanOptions,
     tx: &Sender<ScanEvent>,
@@ -128,6 +158,7 @@ pub fn scan_streaming(
     let mut summary = ScanSummary::default();
     let mut seen_paths = HashSet::new();
     let mut scanned_dirs: usize = 0;
+    let effective_home = options.home_dir.clone().or_else(detect_home_dir);
 
     'roots: for root in &options.roots {
         if cancel.load(Ordering::Relaxed) {
@@ -178,8 +209,21 @@ pub fn scan_streaming(
                 continue;
             }
 
+            // Skip well-known application directories directly under the user's home directory.
+            if !options.include_home_app_dirs
+                && effective_home
+                    .as_deref()
+                    .is_some_and(|home| is_home_app_dir(entry.path(), home))
+            {
+                summary.skipped_home_app_dirs += 1;
+                it.skip_current_dir();
+                continue;
+            }
+
             scanned_dirs += 1;
-            if scanned_dirs % 64 == 0 && tx.send(ScanEvent::Progress { scanned_dirs }).is_err() {
+            if scanned_dirs.is_multiple_of(64)
+                && tx.send(ScanEvent::Progress { scanned_dirs }).is_err()
+            {
                 summary.cancelled = true;
                 break 'roots;
             }
@@ -214,14 +258,59 @@ pub fn scan_streaming(
                 continue;
             }
 
+            // Skip any directory containing nested `.git` metadata (directory or file) at any depth.
+            match find_nested_git_metadata(entry.path()) {
+                Ok(Some(git_path)) => {
+                    summary.skipped_nested_git += 1;
+                    let item = SkippedItem {
+                        path: entry.path().to_path_buf(),
+                        reason: format!("contains nested .git metadata at {}", git_path.display()),
+                    };
+                    if tx.send(ScanEvent::Skipped(item)).is_err() {
+                        summary.cancelled = true;
+                        break 'roots;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    summary.skipped_errors += 1;
+                    let item = SkippedItem {
+                        path: entry.path().to_path_buf(),
+                        reason: format!("could not verify nested .git metadata: {err}"),
+                    };
+                    if tx.send(ScanEvent::Skipped(item)).is_err() {
+                        summary.cancelled = true;
+                        break 'roots;
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+            }
+
             // Skip any directory containing Git-tracked files (fail-closed on git error).
             match has_git_tracked_files(entry.path()) {
                 Ok(true) => {
                     summary.skipped_git_tracked += 1;
+                    let item = SkippedItem {
+                        path: entry.path().to_path_buf(),
+                        reason: "contains Git-tracked files".to_string(),
+                    };
+                    if tx.send(ScanEvent::Skipped(item)).is_err() {
+                        summary.cancelled = true;
+                        break 'roots;
+                    }
                     continue;
                 }
-                Err(_) => {
+                Err(err) => {
                     summary.skipped_errors += 1;
+                    let item = SkippedItem {
+                        path: entry.path().to_path_buf(),
+                        reason: format!("could not verify Git-tracked files: {err}"),
+                    };
+                    if tx.send(ScanEvent::Skipped(item)).is_err() {
+                        summary.cancelled = true;
+                        break 'roots;
+                    }
                     continue;
                 }
                 Ok(false) => {}
@@ -240,6 +329,7 @@ pub fn scan_streaming(
                 continue;
             }
 
+            // If activity cannot be determined reliably, treat as recently active (0 days).
             let last_activity = latest_project_activity(parent);
             let age_days = last_activity
                 .and_then(|t| now.duration_since(t).ok())
@@ -324,37 +414,47 @@ fn dir_stats(path: &Path, cancel: &AtomicBool) -> (u64, u64, usize, usize) {
     (total_bytes, file_count, errors, symlinks)
 }
 
-/// Computes when the project was last actively worked on by checking:
-/// 1. Most recent Git commit timestamp (if inside a Git repository).
-/// 2. Most recent source file mtime under `project_root`, strictly ignoring build artifact
-///    directories (`target/`, `node_modules/`, `.venv/`, `dist/`, `build/`, etc.) and VCS folders.
-pub fn latest_project_activity(project_root: &Path) -> Option<SystemTime> {
-    let git_time = latest_git_commit_time(project_root);
-    let source_time = latest_source_mtime(project_root);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceActivity {
+    Latest(SystemTime),
+    Empty,
+    /// Encountered unreadable entries so newer source edits cannot be ruled out.
+    Indeterminate,
+}
 
-    match (git_time, source_time) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+fn resolve_project_activity(
+    git_time: Option<SystemTime>,
+    source: SourceActivity,
+) -> Option<SystemTime> {
+    match source {
+        SourceActivity::Indeterminate => None,
+        SourceActivity::Empty => git_time,
+        SourceActivity::Latest(src_time) => Some(git_time.map_or(src_time, |g| g.max(src_time))),
     }
 }
 
-fn latest_source_mtime(project_root: &Path) -> Option<SystemTime> {
-    const MAX_SOURCE_DEPTH: usize = 4;
-    const MAX_SAMPLED_FILES: usize = 600;
+/// Computes when the project was last actively worked on by checking:
+/// 1. Most recent Git commit timestamp (if inside a Git repository).
+/// 2. Most recent source file mtime under `project_root` (without depth or sample limits),
+///    strictly ignoring build artifact directories (`target/`, `node_modules/`, `.venv/`, etc.)
+///    and VCS folders.
+///
+/// Returns `None` if activity cannot be reliably determined (e.g. unreadable source entries
+/// or neither source files nor Git history exist), in which case callers treat the project as
+/// recently active (`0` days idle).
+pub fn latest_project_activity(project_root: &Path) -> Option<SystemTime> {
+    let git_time = latest_git_commit_time(project_root);
+    let source = latest_source_mtime(project_root);
+    resolve_project_activity(git_time, source)
+}
 
+fn latest_source_mtime(project_root: &Path) -> SourceActivity {
     let mut latest: Option<SystemTime> = None;
-    let mut sampled: usize = 0;
 
-    let mut it = WalkDir::new(project_root)
-        .follow_links(false)
-        .max_depth(MAX_SOURCE_DEPTH)
-        .into_iter();
-
+    let mut it = WalkDir::new(project_root).follow_links(false).into_iter();
     while let Some(next) = it.next() {
         let Ok(entry) = next else {
-            continue;
+            return SourceActivity::Indeterminate;
         };
 
         if entry.depth() == 0 {
@@ -379,28 +479,30 @@ fn latest_source_mtime(project_root: &Path) -> Option<SystemTime> {
         }
 
         if entry.file_type().is_file() {
-            sampled += 1;
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    latest = Some(match latest {
-                        Some(prev) if prev >= mtime => prev,
-                        _ => mtime,
-                    });
-                }
-            }
-            if sampled >= MAX_SAMPLED_FILES {
-                break;
-            }
+            let Ok(meta) = entry.metadata() else {
+                return SourceActivity::Indeterminate;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return SourceActivity::Indeterminate;
+            };
+            latest = Some(match latest {
+                Some(prev) if prev >= mtime => prev,
+                _ => mtime,
+            });
         }
     }
 
-    latest
+    match latest {
+        Some(ts) => SourceActivity::Latest(ts),
+        None => SourceActivity::Empty,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[test]
@@ -465,5 +567,14 @@ mod tests {
 
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].ecosystem, Ecosystem::Python);
+    }
+
+    #[test]
+    fn indeterminate_source_activity_overrides_old_git_timestamp() {
+        let old_git = SystemTime::now() - Duration::from_secs(90 * 86_400);
+        // Even with an old git commit, an indeterminate source scan must return None
+        // so the caller conservatively treats the project as recently active (0d).
+        assert!(resolve_project_activity(Some(old_git), SourceActivity::Indeterminate).is_none());
+        assert!(resolve_project_activity(None, SourceActivity::Empty).is_none());
     }
 }

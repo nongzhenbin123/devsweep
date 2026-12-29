@@ -15,17 +15,18 @@
    - `dist/`、`build/`：标记为谨慎项（`[!]`），**默认不参与全选或默认 CLI 清理**（防止误删手写或已提交产物）。
 2. **多层防误删护栏**：
    - 不跟随软链接和 Windows NTFS Junction / Reparse Point。
-   - 含有 **Git 已跟踪文件**的目录直接跳过（通过 `git ls-files` 验证）。
-   - 删除前再次校验项目标记、软链/Junction 状态与 Git 跟踪状态。
+   - 默认不进入用户主目录下的应用目录（如 `.cursor`、`.vscode-server`、`.antigravity`、`.nvm`、`AppData` 等，避免误碰已安装工具；确需扫描时可加 `--include-home-app-dirs`）。
+   - 产物目录内部任意深度存在 **`.git`（目录或文件）** 或含有 **Git 已跟踪文件**（`git ls-files`）时直接跳过并说明原因。
+   - 删除前再次复检项目标记、软链/Junction、内部 `.git` 与 Git 跟踪状态。
    - 直接使用 `walkdir` 遍历，避开 `ignore` crate 默认遵守 `.gitignore` 和跳过隐藏目录导致漏扫 `target/`、`node_modules/`、`.venv/` 的坑。
 3. **明确区分“移入回收站”与“永久释放”**：
    - 默认移入系统回收站 / Trash，并在界面和输出中明确提示：**清空回收站前磁盘占用不会减少**。
-   - Windows 上通过 `IFileOperation` 移入回收站，避免超出回收站容量时被静默永久删除。
+   - Windows 上通过 `trash >= 5.4.2` 调用 `ITransferSource::RecycleItem`（而非无法回收时会永久删除或阻塞弹窗的 `IFileOperation::DeleteItem`）；当目录超出回收站容量或驱动器不支持回收站时，会保留原目录并返回错误原因。
    - 永久删除需显式触发（`--permanent` 或 TUI 中按 `Shift+D`），且必须输入 `DELETE` 二次确认。
 4. **后台线程流式扫描与清理，绝不卡界面**：
    - 启动即渲染 TUI，扫描在后台线程进行并通过 channel 逐条推送结果；大型 `node_modules/` 清理同样在后台线程执行并实时汇报进度。
 5. **“最后活跃时间”只看源码与 Git 提交**：
-   - 综合最近一次 `git log` 提交时间与源码文件修改时间，绝不使用构建产物目录自身的修改时间。
+   - 综合最近一次 `git log` 提交时间与完整源码树修改时间（不设深度和采样上限），绝不使用构建产物目录自身的修改时间；无法确定时保守按“最近活跃（`0d`）”处理。
 
 ## 支持的语言与生态
 

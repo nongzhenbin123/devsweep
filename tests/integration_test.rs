@@ -256,13 +256,240 @@ fn streaming_scan_emits_entries_and_finished_event() {
                 found += 1;
             }
             ScanEvent::Finished(_) => saw_finished = true,
-            ScanEvent::Progress { .. } => {}
+            ScanEvent::Progress { .. } | ScanEvent::Skipped(_) => {}
         }
     }
     handle.join().unwrap();
 
     assert_eq!(found, 1);
     assert!(saw_finished);
+}
+
+#[test]
+fn skips_and_refuses_artifact_containing_nested_git_dir_or_file() {
+    let workspace = tempdir().expect("create temp workspace");
+
+    // 1. Artifact directory containing a nested `.git` DIRECTORY deep inside
+    let node_proj = workspace.path().join("app-with-nested-git-dir");
+    let nested_git_dir = node_proj.join("node_modules/vendor/deep-pkg/.git");
+    fs::create_dir_all(&nested_git_dir).unwrap();
+    fs::write(node_proj.join("package.json"), "{}").unwrap();
+    fs::write(nested_git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 2. Artifact directory containing a nested `.git` FILE (submodule/worktree) deep inside
+    let rust_proj = workspace.path().join("app-with-nested-git-file");
+    let nested_sub = rust_proj.join("target/checkouts/sub");
+    fs::create_dir_all(&nested_sub).unwrap();
+    fs::write(
+        rust_proj.join("Cargo.toml"),
+        "[package]\nname = \"nested-git\"\n",
+    )
+    .unwrap();
+    fs::write(
+        nested_sub.join(".git"),
+        "gitdir: ../../../.git/modules/sub\n",
+    )
+    .unwrap();
+
+    // Scanner must skip BOTH artifact directories and report clear reasons.
+    let report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        ..Default::default()
+    });
+    assert!(
+        report.entries.is_empty(),
+        "artifact directories containing nested .git must be skipped, got: {:?}",
+        report.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    assert_eq!(report.skipped_nested_git, 2);
+    assert_eq!(report.skipped_items.len(), 2);
+    assert!(
+        report
+            .skipped_items
+            .iter()
+            .all(|item| item.reason.contains(".git")),
+        "skipped reasons must explain nested .git: {:?}",
+        report.skipped_items
+    );
+
+    // Pre-delete re-validation must also refuse deleting both.
+    let crafted_node = ArtifactEntry {
+        path: node_proj.join("node_modules"),
+        project_root: node_proj.clone(),
+        project_name: "app-with-nested-git-dir".to_string(),
+        artifact_name: "node_modules".to_string(),
+        ecosystem: Ecosystem::Node,
+        risk: RiskLevel::Safe,
+        description: "Node.js dependencies".to_string(),
+        size_bytes: 64,
+        file_count: 1,
+        age_days: 0,
+    };
+    let crafted_rust = ArtifactEntry {
+        path: rust_proj.join("target"),
+        project_root: rust_proj.clone(),
+        project_name: "app-with-nested-git-file".to_string(),
+        artifact_name: "target".to_string(),
+        ecosystem: Ecosystem::Rust,
+        risk: RiskLevel::Safe,
+        description: "Cargo build artifacts".to_string(),
+        size_bytes: 64,
+        file_count: 1,
+        age_days: 0,
+    };
+
+    assert!(
+        validate_before_delete(&crafted_node).is_err(),
+        "must refuse deleting artifact with nested .git directory"
+    );
+    assert!(
+        validate_before_delete(&crafted_rust).is_err(),
+        "must refuse deleting artifact with nested .git file"
+    );
+
+    let clean_report = clean_entries(&[crafted_node, crafted_rust], DeleteMode::Permanent, false);
+    assert!(clean_report.removed.is_empty());
+    assert_eq!(clean_report.failed.len(), 2);
+    assert!(nested_git_dir.join("HEAD").exists());
+    assert!(nested_sub.join(".git").exists());
+}
+
+#[test]
+fn skips_home_app_directories_by_default() {
+    let fake_home = tempdir().expect("create temp home dir");
+
+    // Application directories directly under user's home dir must NOT be entered by default.
+    for app_rel in [
+        ".cursor/extensions/ext-a",
+        ".vscode-server/bin/abc",
+        ".antigravity/plugins/demo",
+        ".nvm/versions/node/v22",
+        "AppData/Roaming/some-tool",
+    ] {
+        let dir = fake_home.path().join(app_rel);
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        fs::write(dir.join("node_modules/pkg/index.js"), vec![0u8; 1024]).unwrap();
+    }
+
+    // Normal user project under home dir MUST still be discovered.
+    let normal_proj = fake_home.path().join("projects/my-app");
+    fs::create_dir_all(normal_proj.join("target")).unwrap();
+    fs::write(
+        normal_proj.join("Cargo.toml"),
+        "[package]\nname = \"my-app\"\n",
+    )
+    .unwrap();
+    fs::write(normal_proj.join("target/out.bin"), vec![0u8; 2048]).unwrap();
+
+    let report = scan(&ScanOptions {
+        roots: vec![fake_home.path().to_path_buf()],
+        home_dir: Some(fake_home.path().to_path_buf()),
+        include_home_app_dirs: false,
+        ..Default::default()
+    });
+
+    assert_eq!(
+        report.entries.len(),
+        1,
+        "expected only normal project artifact, got: {:?}",
+        report.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    assert_eq!(report.entries[0].project_name, "my-app");
+    assert_eq!(report.skipped_home_app_dirs, 5);
+
+    // Explicit opt-in allows descending into home app directories if requested.
+    let opt_in_report = scan(&ScanOptions {
+        roots: vec![fake_home.path().to_path_buf()],
+        home_dir: Some(fake_home.path().to_path_buf()),
+        include_home_app_dirs: true,
+        ..Default::default()
+    });
+    assert_eq!(opt_in_report.entries.len(), 6);
+}
+
+#[test]
+fn detects_recent_source_beyond_depth_and_sample_limits() {
+    use std::time::{Duration, SystemTime};
+
+    let workspace = tempdir().expect("create temp workspace");
+    let sixty_days_ago = SystemTime::now() - Duration::from_secs(60 * 86_400);
+
+    // Project 1: deeply nested (depth > 4) fresh source file while root files are 60 days old.
+    let deep_proj = workspace.path().join("deep-src-proj");
+    fs::create_dir_all(deep_proj.join("target")).unwrap();
+    fs::write(deep_proj.join("target/app.bin"), vec![0u8; 1024]).unwrap();
+    let deep_cargo = deep_proj.join("Cargo.toml");
+    fs::write(&deep_cargo, "[package]\nname = \"deep\"\n").unwrap();
+    set_mtime(&deep_cargo, sixty_days_ago);
+
+    let deep_file_dir = deep_proj.join("src/a/b/c/d/e/f");
+    fs::create_dir_all(&deep_file_dir).unwrap();
+    fs::write(deep_file_dir.join("recent.rs"), "pub fn hi() {}\n").unwrap();
+
+    // Project 2: > 600 old source files plus one fresh file sorted at the end.
+    let many_proj = workspace.path().join("many-src-proj");
+    fs::create_dir_all(many_proj.join("target")).unwrap();
+    fs::write(many_proj.join("target/app.bin"), vec![0u8; 1024]).unwrap();
+    let many_cargo = many_proj.join("Cargo.toml");
+    fs::write(&many_cargo, "[package]\nname = \"many\"\n").unwrap();
+    set_mtime(&many_cargo, sixty_days_ago);
+
+    let src_dir = many_proj.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..650 {
+        let p = src_dir.join(format!("a_old_{i:04}.rs"));
+        fs::write(&p, "pub fn old() {}\n").unwrap();
+        set_mtime(&p, sixty_days_ago);
+    }
+    fs::write(src_dir.join("zzz_recent.rs"), "pub fn fresh() {}\n").unwrap();
+
+    // Neither project is older than 30 days because both have freshly modified source files!
+    let stale_report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        older_than_days: Some(30),
+        ..Default::default()
+    });
+    assert!(
+        stale_report.entries.is_empty(),
+        "projects with deep or >600-index recent source must NOT be reported as stale: {:?}",
+        stale_report
+            .entries
+            .iter()
+            .map(|e| (&e.project_name, e.age_days))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn treats_indeterminate_activity_as_recently_active() {
+    let workspace = tempdir().expect("create temp workspace");
+
+    // Python venv with pyvenv.cfg inside, but NO source files in project_root and NO git repo.
+    // Activity time cannot be determined from source/git -> must default to recently active (0d).
+    let py_proj = workspace.path().join("indeterminate-py");
+    fs::create_dir_all(py_proj.join(".venv")).unwrap();
+    fs::write(py_proj.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(py_proj.join(".venv/pkg.bin"), vec![0u8; 1024]).unwrap();
+
+    let all_report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        ..Default::default()
+    });
+    assert_eq!(all_report.entries.len(), 1);
+    assert_eq!(all_report.entries[0].age_days, 0);
+
+    let stale_report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        older_than_days: Some(1),
+        ..Default::default()
+    });
+    assert!(stale_report.entries.is_empty());
+}
+
+fn set_mtime(path: &Path, time: std::time::SystemTime) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
 }
 
 fn create_dir_link(target: &Path, link: &Path) -> bool {

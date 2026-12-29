@@ -1,5 +1,5 @@
 use crate::rules::match_artifact;
-use crate::safety::{has_git_tracked_files, is_symlink_or_junction};
+use crate::safety::{find_nested_git_metadata, has_git_tracked_files, is_symlink_or_junction};
 use crate::scanner::ArtifactEntry;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -48,7 +48,8 @@ pub struct CleanReport {
 /// 1. Target is NOT a symlink or Windows junction/reparse point.
 /// 2. Target exists, is a directory, and is not a filesystem root.
 /// 3. Project markers still verify at deletion time (prevents TOCTOU mistakes).
-/// 4. Target does NOT contain any Git-tracked files (fail-closed on git error).
+/// 4. Target does NOT contain nested `.git` metadata (directory or file) at any depth.
+/// 5. Target does NOT contain any Git-tracked files (fail-closed on git error).
 pub fn validate_before_delete(entry: &ArtifactEntry) -> Result<()> {
     let path = &entry.path;
 
@@ -74,6 +75,15 @@ pub fn validate_before_delete(entry: &ArtifactEntry) -> Result<()> {
 
     if match_artifact(dir_name, parent, path).is_none() {
         bail!("project marker check no longer matches at deletion time");
+    }
+
+    match find_nested_git_metadata(path) {
+        Ok(Some(git_path)) => bail!(
+            "refusing to delete directory containing nested .git metadata at '{}'",
+            git_path.display()
+        ),
+        Err(err) => bail!("cannot verify nested .git metadata safely: {err}"),
+        Ok(None) => {}
     }
 
     match has_git_tracked_files(path) {
@@ -144,9 +154,11 @@ pub fn clean_entries(entries: &[ArtifactEntry], mode: DeleteMode, dry_run: bool)
 
 /// Moves a directory to the OS Trash / Recycle Bin.
 ///
-/// On Windows, `trash` 5.x uses `IFileOperation` and returns an error (e.g.
-/// `the item is too large for the Recycle Bin`) instead of silently falling back
-/// to permanent deletion when a directory exceeds Recycle Bin capacity.
+/// On Windows, `trash >= 5.4.2` uses `ITransferSource::RecycleItem` (not
+/// `IFileOperation::DeleteItem`, which can permanently delete or block on a modal
+/// dialog when recycling fails). If an item cannot be recycled (e.g. it exceeds the
+/// Recycle Bin capacity or resides on a drive without a Recycle Bin), it is left in
+/// place and an error is returned.
 fn move_to_trash_safely(path: &std::path::Path) -> Result<()> {
     trash::delete(path).map_err(|e| {
         anyhow::anyhow!(
