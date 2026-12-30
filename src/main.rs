@@ -48,7 +48,7 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&clean_report)?);
                 } else if !skipped_caution.is_empty() {
                     println!(
-                        "No safe build artifacts found ({} caution director{} like dist/build skipped; pass --include-caution to include).",
+                        "No safe build artifacts found ({} caution director{} such as dist/build or lockfile-less node_modules skipped; pass --include-caution to include).",
                         skipped_caution.len(),
                         if skipped_caution.len() == 1 { "y" } else { "ies" }
                     );
@@ -64,7 +64,7 @@ fn main() -> Result<()> {
                 print_entries_table(&targets);
                 if !skipped_caution.is_empty() {
                     println!(
-                        "Note: Skipped {} caution director{} (dist/build). Pass --include-caution to include them.",
+                        "Note: Skipped {} caution director{} (e.g. dist/build or lockfile-less node_modules). Pass --include-caution to include them.",
                         skipped_caution.len(),
                         if skipped_caution.len() == 1 { "y" } else { "ies" }
                     );

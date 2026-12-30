@@ -477,7 +477,7 @@ impl App {
             self.selected.insert(path);
             if is_caution {
                 self.status_message =
-                    "Selected a [caution] directory (dist/build). Double-check it has no manual files."
+                    "Selected a [caution] directory (e.g. dist/build or lockfile-less node_modules). Double-check before cleaning."
                         .to_string();
             }
         }
@@ -515,7 +515,7 @@ impl App {
             }
             if caution_count > 0 {
                 self.status_message = format!(
-                    "Selected all safe artifacts ({caution_count} caution dir(s) like dist/build left unchecked; press Space to select individually)."
+                    "Selected all safe artifacts ({caution_count} caution dir(s) left unchecked; press Space to select individually)."
                 );
             } else {
                 self.status_message = "Selected all visible safe artifacts.".to_string();
@@ -917,55 +917,38 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &mut App) {
     )
     .bottom_margin(1);
 
+    let focused_row = app.table_state.selected();
+
     let rows: Vec<Row> = visible
         .iter()
-        .map(|&idx| {
+        .enumerate()
+        .map(|(row_pos, &idx)| {
             let entry = &app.entries[idx];
             let is_selected = app.selected.contains(&entry.path);
-            let check = if is_selected { "[x]" } else { "[ ]" };
-            let check_style = if is_selected {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
+            let is_focused = focused_row == Some(row_pos);
+            let styles = compute_row_styles(
+                is_focused,
+                is_selected,
+                entry.risk,
+                entry.size_bytes,
+                entry.age_days,
+                entry.ecosystem,
+            );
 
+            let check = if is_selected { "[x]" } else { "[ ]" };
             let artifact_label = match entry.risk {
                 RiskLevel::Safe => entry.artifact_name.clone(),
                 RiskLevel::Caution => format!("{} [!]", entry.artifact_name),
             };
-            let artifact_style = match entry.risk {
-                RiskLevel::Safe => Style::default().fg(Color::Gray),
-                RiskLevel::Caution => Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            };
-
-            let size_style = if entry.size_bytes >= 500 * 1024 * 1024 {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            } else if entry.size_bytes >= 100 * 1024 * 1024 {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::White)
-            };
-
-            let age_style = if entry.age_days >= 30 {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
 
             Row::new(vec![
-                Cell::from(check).style(check_style),
-                Cell::from(entry.ecosystem.display_name())
-                    .style(Style::default().fg(ecosystem_color(entry.ecosystem))),
-                Cell::from(entry.project_name.clone()),
-                Cell::from(artifact_label).style(artifact_style),
-                Cell::from(format_size(entry.size_bytes, BINARY)).style(size_style),
-                Cell::from(format!("{}d", entry.age_days)).style(age_style),
-                Cell::from(entry.path.display().to_string())
-                    .style(Style::default().fg(Color::DarkGray)),
+                Cell::from(check).style(styles.check),
+                Cell::from(entry.ecosystem.display_name()).style(styles.lang),
+                Cell::from(entry.project_name.clone()).style(styles.project),
+                Cell::from(artifact_label).style(styles.artifact),
+                Cell::from(format_size(entry.size_bytes, BINARY)).style(styles.size),
+                Cell::from(format!("{}d", entry.age_days)).style(styles.age),
+                Cell::from(entry.path.display().to_string()).style(styles.path),
             ])
         })
         .collect();
@@ -1004,7 +987,8 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &mut App) {
         )
         .row_highlight_style(
             Style::default()
-                .bg(Color::DarkGray)
+                .bg(HIGHLIGHT_ROW_BG)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
@@ -1200,15 +1184,125 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+const HIGHLIGHT_ROW_BG: Color = Color::Blue;
+
+struct RowCellStyles {
+    check: Style,
+    lang: Style,
+    project: Style,
+    artifact: Style,
+    size: Style,
+    age: Style,
+    path: Style,
+}
+
+fn compute_row_styles(
+    is_focused: bool,
+    is_selected: bool,
+    risk: RiskLevel,
+    size_bytes: u64,
+    age_days: u64,
+    eco: Ecosystem,
+) -> RowCellStyles {
+    let muted_fg = if is_focused {
+        Color::White
+    } else {
+        Color::Gray
+    };
+
+    let check = if is_selected {
+        Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(muted_fg)
+    };
+
+    let lang_fg = if is_focused && eco == Ecosystem::Python {
+        Color::LightCyan
+    } else {
+        ecosystem_color(eco)
+    };
+
+    let artifact = match risk {
+        RiskLevel::Safe => Style::default().fg(muted_fg),
+        RiskLevel::Caution => Style::default()
+            .fg(Color::LightYellow)
+            .add_modifier(Modifier::BOLD),
+    };
+
+    let size = if size_bytes >= 500 * 1024 * 1024 {
+        Style::default()
+            .fg(Color::LightRed)
+            .add_modifier(Modifier::BOLD)
+    } else if size_bytes >= 100 * 1024 * 1024 {
+        Style::default().fg(Color::LightYellow)
+    } else {
+        Style::default().fg(Color::White)
+    };
+
+    let age = if age_days >= 30 {
+        Style::default().fg(Color::LightYellow)
+    } else {
+        Style::default().fg(muted_fg)
+    };
+
+    RowCellStyles {
+        check,
+        lang: Style::default().fg(lang_fg),
+        project: Style::default().fg(Color::White),
+        artifact,
+        size,
+        age,
+        path: Style::default().fg(muted_fg),
+    }
+}
+
 fn ecosystem_color(eco: Ecosystem) -> Color {
     match eco {
         Ecosystem::Rust => Color::LightRed,
-        Ecosystem::Node => Color::Green,
+        Ecosystem::Node => Color::LightGreen,
         Ecosystem::Python => Color::LightBlue,
-        Ecosystem::Java => Color::Yellow,
-        Ecosystem::DotNet => Color::Magenta,
+        Ecosystem::Java => Color::LightYellow,
+        Ecosystem::DotNet => Color::LightMagenta,
         Ecosystem::Zig => Color::LightYellow,
-        Ecosystem::Swift => Color::Red,
-        Ecosystem::Cpp => Color::Cyan,
+        Ecosystem::Swift => Color::LightRed,
+        Ecosystem::Cpp => Color::LightCyan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focused_row_cells_remain_visible_against_highlight_background() {
+        for &eco in Ecosystem::ALL {
+            for is_selected in [false, true] {
+                for risk in [RiskLevel::Safe, RiskLevel::Caution] {
+                    let styles = compute_row_styles(true, is_selected, risk, 1024, 0, eco);
+                    for fg in [
+                        styles.check.fg,
+                        styles.lang.fg,
+                        styles.project.fg,
+                        styles.artifact.fg,
+                        styles.size.fg,
+                        styles.age.fg,
+                        styles.path.fg,
+                    ] {
+                        assert_ne!(
+                            fg,
+                            Some(HIGHLIGHT_ROW_BG),
+                            "focused cell fg must not match highlight bg for {eco:?}"
+                        );
+                        assert_ne!(
+                            fg,
+                            Some(Color::DarkGray),
+                            "focused cell fg must not use low-contrast DarkGray for {eco:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

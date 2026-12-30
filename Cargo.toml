@@ -1,20 +1,36 @@
 [package]
 name = "devsweep"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
-description = "A fast, safe, cross-platform CLI & TUI tool to find and clean build artifacts across multi-language projects."
+description = "A fast, safe, cross-platform CLI, TUI & GUI tool to find and clean build artifacts across multi-language projects."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/nongzhenbin123/devsweep"
-keywords = ["cli", "tui", "cleaner", "disk-usage", "developer-tools"]
+keywords = ["cli", "tui", "gui", "cleaner", "disk-usage"]
 categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "devsweep"
+path = "src/main.rs"
+
+[[bin]]
+name = "devsweep-gui"
+path = "src/bin/devsweep_gui.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
 
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
+eframe = { version = "0.31", optional = true }
+egui_extras = { version = "0.31", optional = true }
 humansize = "2.1"
 ratatui = "0.29"
+rfd = { version = "0.15", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 trash = "5.4.2"

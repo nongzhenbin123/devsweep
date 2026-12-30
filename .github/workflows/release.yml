@@ -38,20 +38,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
+      - name: Build CLI release binary
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Build Windows GUI release binary
+        if: runner.os == 'Windows'
+        run: cargo build --release --features gui --bin devsweep-gui --target ${{ matrix.target }}
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         run: |
           tar -czf ${{ matrix.asset_name }}.tar.gz -C target/${{ matrix.target }}/release devsweep
-      - name: Package archive (Windows)
+      - name: Package archive & GUI exe (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path target/${{ matrix.target }}/release/devsweep.exe -DestinationPath ${{ matrix.asset_name }}.zip
+          Copy-Item target/${{ matrix.target }}/release/devsweep-gui.exe devsweep-gui-windows-x86_64.exe
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             ${{ matrix.asset_name }}.tar.gz
             ${{ matrix.asset_name }}.zip
+            devsweep-gui-windows-x86_64.exe

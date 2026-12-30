@@ -31,5 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
+      - name: Check Windows GUI binary
+        if: runner.os == 'Windows'
+        run: |
+          cargo clippy --features gui --bin devsweep-gui -- -D warnings
+          cargo build --features gui --bin devsweep-gui

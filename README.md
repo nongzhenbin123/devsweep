@@ -51,10 +51,13 @@ Run `devsweep rules` at any time to inspect the full built-in rule table.
 git clone https://github.com/nongzhenbin123/devsweep.git
 cd devsweep
 cargo install --path .
+
+# Build the Windows desktop GUI (devsweep-gui.exe)
+cargo build --release --features gui --bin devsweep-gui
 ```
 
 ### Prebuilt binaries
-Download single-file binaries for Linux, macOS (Apple Silicon & Intel), and Windows from [GitHub Releases](https://github.com/nongzhenbin123/devsweep/releases).
+Download single-file binaries for Linux, macOS (Apple Silicon & Intel), and Windows — including the standalone Windows GUI (`devsweep-gui-windows-x86_64.exe`, double-click to launch with no console window, Trash-only) — from [GitHub Releases](https://github.com/nongzhenbin123/devsweep/releases).
 
 ## Usage
 

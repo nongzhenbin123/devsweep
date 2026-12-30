@@ -53,10 +53,13 @@
 git clone https://github.com/nongzhenbin123/devsweep.git
 cd devsweep
 cargo install --path .
+
+# 编译桌面图形版（devsweep-gui.exe）
+cargo build --release --features gui --bin devsweep-gui
 ```
 
 ### 预编译单文件
-可前往 [GitHub Releases](https://github.com/nongzhenbin123/devsweep/releases) 下载 Windows / macOS / Linux 跨平台预编译二进制文件。
+可前往 [GitHub Releases](https://github.com/nongzhenbin123/devsweep/releases) 下载 Windows / macOS / Linux 命令行预编译包，以及可直接双击运行的 **Windows 中文图形版**（`devsweep-gui-windows-x86_64.exe`，不弹黑框，默认不勾选，仅移入回收站）。
 
 ## 使用方法
 
