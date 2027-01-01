@@ -12,18 +12,14 @@ const MAX_HISTORY_RECORDS: usize = 500;
 ///
 /// Honors `DEVSWEEP_DATA_DIR` if set (useful for portable mode and isolated tests).
 pub fn default_data_dir() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("DEVSWEEP_DATA_DIR") {
-        if !custom.is_empty() {
-            return Some(PathBuf::from(custom));
-        }
+    if let Some(custom) = std::env::var_os("DEVSWEEP_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(custom));
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            if !appdata.is_empty() {
-                return Some(PathBuf::from(appdata).join("devsweep"));
-            }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(appdata).join("devsweep"));
         }
         std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
@@ -44,10 +40,8 @@ pub fn default_data_dir() -> Option<PathBuf> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return Some(PathBuf::from(xdg).join("devsweep"));
-            }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("devsweep"));
         }
         std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -273,12 +267,11 @@ pub fn path_is_equal_or_descendant(candidate: &Path, base: &Path) -> bool {
     let cand_norm = comparable_path(candidate);
     let base_norm = comparable_path(base);
 
-    if cand_norm.starts_with(&base_norm) {
-        return true;
-    }
-
     #[cfg(windows)]
     {
+        if cand_norm.starts_with(&base_norm) {
+            return true;
+        }
         let c = strip_verbatim_prefix(&cand_norm).to_ascii_lowercase();
         let b = strip_verbatim_prefix(&base_norm).to_ascii_lowercase();
         if c == b {
@@ -295,7 +288,7 @@ pub fn path_is_equal_or_descendant(candidate: &Path, base: &Path) -> bool {
 
     #[cfg(not(windows))]
     {
-        false
+        cand_norm.starts_with(&base_norm)
     }
 }
 
