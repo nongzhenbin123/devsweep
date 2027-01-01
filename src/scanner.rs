@@ -5,6 +5,7 @@ use crate::safety::{
     detect_home_dir, find_nested_git_metadata, has_git_tracked_files, is_home_app_dir,
     is_symlink_or_junction, latest_git_commit_time,
 };
+use crate::state::ProtectedList;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -26,6 +27,8 @@ pub struct ScanOptions {
     pub home_dir: Option<PathBuf>,
     /// Whether to descend into well-known application directories directly under the home dir.
     pub include_home_app_dirs: bool,
+    /// Optional explicit protected list (when `None`, loads the persisted user protected list).
+    pub protected_list: Option<ProtectedList>,
 }
 
 impl Default for ScanOptions {
@@ -38,6 +41,7 @@ impl Default for ScanOptions {
             max_depth: None,
             home_dir: None,
             include_home_app_dirs: false,
+            protected_list: None,
         }
     }
 }
@@ -75,6 +79,7 @@ pub struct ScanSummary {
     pub skipped_git_tracked: usize,
     pub skipped_nested_git: usize,
     pub skipped_home_app_dirs: usize,
+    pub skipped_protected: usize,
     pub cancelled: bool,
 }
 
@@ -83,7 +88,10 @@ pub struct ScanSummary {
 pub enum ScanEvent {
     Found(ArtifactEntry),
     Skipped(SkippedItem),
-    Progress { scanned_dirs: usize },
+    Progress {
+        scanned_dirs: usize,
+        current_dir: Option<PathBuf>,
+    },
     Finished(ScanSummary),
 }
 
@@ -99,6 +107,7 @@ pub struct ScanReport {
     pub skipped_git_tracked: usize,
     pub skipped_nested_git: usize,
     pub skipped_home_app_dirs: usize,
+    pub skipped_protected: usize,
 }
 
 /// Synchronous wrapper around `scan_streaming` for CLI subcommands and tests.
@@ -136,6 +145,7 @@ pub fn scan(options: &ScanOptions) -> ScanReport {
         skipped_git_tracked: summary.skipped_git_tracked,
         skipped_nested_git: summary.skipped_nested_git,
         skipped_home_app_dirs: summary.skipped_home_app_dirs,
+        skipped_protected: summary.skipped_protected,
     }
 }
 
@@ -159,6 +169,27 @@ pub fn scan_streaming(
     let mut seen_paths = HashSet::new();
     let mut scanned_dirs: usize = 0;
     let effective_home = options.home_dir.clone().or_else(detect_home_dir);
+    let protected_list = match &options.protected_list {
+        Some(list) => list.clone(),
+        None => match ProtectedList::load_default() {
+            Ok(list) => list,
+            Err(err) => {
+                // Fail-closed: if protected list cannot be read, do not risk listing protected items.
+                summary.skipped_errors += 1;
+                let _ = tx.send(ScanEvent::Skipped(SkippedItem {
+                    path: options
+                        .roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                    reason: format!("could not load protected list safely: {err}"),
+                }));
+                summary.elapsed_ms = started.elapsed().as_millis();
+                let _ = tx.send(ScanEvent::Finished(summary.clone()));
+                return summary;
+            }
+        },
+    };
 
     'roots: for root in &options.roots {
         if cancel.load(Ordering::Relaxed) {
@@ -221,8 +252,13 @@ pub fn scan_streaming(
             }
 
             scanned_dirs += 1;
-            if scanned_dirs.is_multiple_of(64)
-                && tx.send(ScanEvent::Progress { scanned_dirs }).is_err()
+            if scanned_dirs.is_multiple_of(32)
+                && tx
+                    .send(ScanEvent::Progress {
+                        scanned_dirs,
+                        current_dir: Some(entry.path().to_path_buf()),
+                    })
+                    .is_err()
             {
                 summary.cancelled = true;
                 break 'roots;
@@ -255,6 +291,20 @@ pub fn scan_streaming(
             let canonical =
                 fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path().to_path_buf());
             if !seen_paths.insert(canonical) {
+                continue;
+            }
+
+            // Skip any artifact inside a user-protected project directory.
+            if let Some(protected_entry) = protected_list.matching_entry(entry.path()) {
+                summary.skipped_protected += 1;
+                let item = SkippedItem {
+                    path: entry.path().to_path_buf(),
+                    reason: format!("protected by list ({})", protected_entry.path.display()),
+                };
+                if tx.send(ScanEvent::Skipped(item)).is_err() {
+                    summary.cancelled = true;
+                    break 'roots;
+                }
                 continue;
             }
 

@@ -12,6 +12,7 @@ English | [简体中文](README_CN.md)
    - `.venv/` / `venv/` is only matched when `pyvenv.cfg` exists **inside** the directory.
    - `dist/` and `build/` are marked as **Caution (`[!]`)** and are **never bulk-selected** by default (`a` in TUI and `devsweep clean` skip them unless explicitly selected or `--include-caution` is passed).
 2. **Defense in Depth Before Deletion**:
+   - **Protected List ("Never clean this project")**: Projects added via GUI right-click are persisted and respected across scanning, CLI cleaning, and pre-delete re-validation.
    - Never follows symlinks or Windows NTFS junctions / reparse points.
    - Skips well-known application directories directly under your home directory by default (`.cursor`, `.vscode-server`, `.antigravity`, `.nvm`, `AppData`, etc.; opt in with `--include-home-app-dirs`).
    - Skips any artifact directory containing **nested `.git` metadata** (directory or file at any depth) or **Git-tracked files** (`git ls-files`), and explains why it was skipped.

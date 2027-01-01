@@ -252,7 +252,7 @@ impl App {
                         self.status_message =
                             format!("Skipped {}: {}", item.path.display(), item.reason);
                     }
-                    ScanEvent::Progress { scanned_dirs } => {
+                    ScanEvent::Progress { scanned_dirs, .. } => {
                         self.scanned_dirs = scanned_dirs;
                     }
                     ScanEvent::Finished(summary) => {
@@ -843,6 +843,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     ];
 
     let mut protected_parts = Vec::new();
+    if app.scan_summary.skipped_protected > 0 {
+        protected_parts.push(format!("{} protected", app.scan_summary.skipped_protected));
+    }
     if app.scan_summary.skipped_nested_git > 0 {
         protected_parts.push(format!(
             "{} nested .git",

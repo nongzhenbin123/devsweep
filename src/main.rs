@@ -4,6 +4,7 @@ use devsweep::cleaner::{clean_entries, DeleteMode};
 use devsweep::cli::{Cli, Commands};
 use devsweep::rules::{RiskLevel, BUILTIN_RULES};
 use devsweep::scanner::{scan, ArtifactEntry, ScanReport};
+use devsweep::state::CleanHistory;
 use humansize::{format_size, BINARY};
 use std::io::{self, IsTerminal, Write};
 
@@ -77,6 +78,9 @@ fn main() -> Result<()> {
             }
 
             let clean_report = clean_entries(&targets, delete_mode, *dry_run);
+            if !*dry_run {
+                record_cli_clean_history(&targets, &clean_report);
+            }
             if *json {
                 println!("{}", serde_json::to_string_pretty(&clean_report)?);
             } else {
@@ -131,6 +135,9 @@ fn print_scan_table(report: &ScanReport) {
     }
 
     let mut notes = Vec::new();
+    if report.skipped_protected > 0 {
+        notes.push(format!("{} protected skipped", report.skipped_protected));
+    }
     if report.skipped_nested_git > 0 {
         notes.push(format!("{} nested .git skipped", report.skipped_nested_git));
     }
@@ -298,6 +305,44 @@ fn prompt_confirm(count: usize, bytes: u64, mode: DeleteMode) -> Result<bool> {
             Ok(line.trim().eq_ignore_ascii_case("DELETE"))
         }
     }
+}
+
+fn record_cli_clean_history(targets: &[ArtifactEntry], report: &devsweep::cleaner::CleanReport) {
+    let Ok(mut history) = CleanHistory::load_default() else {
+        return;
+    };
+    let mode_str = match report.mode {
+        DeleteMode::Trash => "trash",
+        DeleteMode::Permanent => "permanent",
+    };
+    let ok_msg = match report.mode {
+        DeleteMode::Trash => "已移入回收站",
+        DeleteMode::Permanent => "已永久删除",
+    };
+
+    for path in &report.removed {
+        let size = targets
+            .iter()
+            .find(|e| &e.path == path)
+            .map(|e| e.size_bytes)
+            .unwrap_or(0);
+        history.push(path.clone(), size, mode_str, true, ok_msg.to_string());
+    }
+    for failure in &report.failed {
+        let size = targets
+            .iter()
+            .find(|e| e.path == failure.path)
+            .map(|e| e.size_bytes)
+            .unwrap_or(0);
+        history.push(
+            failure.path.clone(),
+            size,
+            mode_str,
+            false,
+            failure.error.clone(),
+        );
+    }
+    let _ = history.save_default();
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

@@ -1,6 +1,10 @@
-use devsweep::cleaner::{clean_entries, validate_before_delete, DeleteMode};
+use devsweep::cleaner::{
+    clean_entries, clean_entries_with_protected, validate_before_delete,
+    validate_before_delete_with_protected, DeleteMode,
+};
 use devsweep::rules::{Ecosystem, RiskLevel};
 use devsweep::scanner::{scan, scan_streaming, ArtifactEntry, ScanEvent, ScanOptions};
+use devsweep::state::{CleanHistory, ProtectedList};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -714,6 +718,126 @@ fn trash_mode_moves_temp_artifact_to_recycle_bin() {
             }
         }
     }
+}
+
+#[test]
+fn protected_list_blocks_scan_cli_clean_and_pre_delete_validation() {
+    let workspace = tempdir().expect("create temp workspace");
+    let data_dir = tempdir().expect("create isolated temp data dir");
+
+    let keep_proj = workspace.path().join("keep-me");
+    let keep_target = keep_proj.join("target");
+    fs::create_dir_all(&keep_target).unwrap();
+    fs::write(
+        keep_proj.join("Cargo.toml"),
+        "[package]\nname = \"keep-me\"\n",
+    )
+    .unwrap();
+    fs::write(keep_target.join("keep.bin"), vec![1u8; 4096]).unwrap();
+
+    let clean_proj = workspace.path().join("clean-me");
+    let clean_target = clean_proj.join("target");
+    fs::create_dir_all(&clean_target).unwrap();
+    fs::write(
+        clean_proj.join("Cargo.toml"),
+        "[package]\nname = \"clean-me\"\n",
+    )
+    .unwrap();
+    fs::write(clean_target.join("clean.bin"), vec![2u8; 2048]).unwrap();
+
+    // Persist `keep-me` in isolated protected.json
+    let mut protected = ProtectedList::default();
+    assert!(protected.add(keep_proj.clone()));
+    let protected_file = data_dir.path().join("protected.json");
+    protected.save_to(&protected_file).unwrap();
+
+    // 1. Scan must skip `keep-me/target` and report only `clean-me/target`.
+    let loaded = ProtectedList::load_from(&protected_file).unwrap();
+    let scan_report = scan(&ScanOptions {
+        roots: vec![workspace.path().to_path_buf()],
+        protected_list: Some(loaded.clone()),
+        ..Default::default()
+    });
+    assert_eq!(scan_report.entries.len(), 1);
+    assert_eq!(scan_report.entries[0].project_name, "clean-me");
+    assert_eq!(scan_report.skipped_protected, 1);
+    assert!(
+        scan_report
+            .skipped_items
+            .iter()
+            .any(|item| item.path == keep_target && item.reason.contains("protected")),
+        "expected skipped reason for protected project, got: {:?}",
+        scan_report.skipped_items
+    );
+
+    // 2. Pre-delete re-validation must refuse deleting a crafted entry for `keep-me/target`.
+    let crafted_keep = ArtifactEntry {
+        path: keep_target.clone(),
+        project_root: keep_proj.clone(),
+        project_name: "keep-me".to_string(),
+        artifact_name: "target".to_string(),
+        ecosystem: Ecosystem::Rust,
+        risk: RiskLevel::Safe,
+        description: "Cargo build artifacts".to_string(),
+        size_bytes: 4096,
+        file_count: 1,
+        age_days: 0,
+    };
+    assert!(validate_before_delete_with_protected(&crafted_keep, &loaded).is_err());
+    let blocked =
+        clean_entries_with_protected(&[crafted_keep], DeleteMode::Permanent, false, &loaded);
+    assert!(blocked.removed.is_empty());
+    assert_eq!(blocked.failed.len(), 1);
+    assert!(keep_target.join("keep.bin").exists());
+
+    // 3. CLI `devsweep clean --yes --permanent` with DEVSWEEP_DATA_DIR must obey protected.json
+    //    AND write the clean operation into isolated history.json.
+    let bin = env!("CARGO_BIN_EXE_devsweep");
+    let output = Command::new(bin)
+        .env("DEVSWEEP_DATA_DIR", data_dir.path())
+        .args(["clean", "--yes", "--permanent"])
+        .arg(workspace.path())
+        .output()
+        .expect("run devsweep clean");
+    assert!(
+        output.status.success(),
+        "devsweep clean failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Protected project untouched; unprotected project cleaned
+    assert!(keep_target.join("keep.bin").exists());
+    assert!(!clean_target.exists());
+
+    // Clean history persisted with timestamp, path, size, and result
+    let history = CleanHistory::load_from(&data_dir.path().join("history.json")).unwrap();
+    assert_eq!(history.records.len(), 1);
+    assert_eq!(history.records[0].path, clean_target);
+    assert_eq!(history.records[0].size_bytes, 2048);
+    assert!(history.records[0].success);
+    assert!(!history.records[0].timestamp_display.is_empty());
+    assert!(!history.records[0].result.is_empty());
+}
+
+#[test]
+fn streaming_scan_stops_promptly_when_cancelled() {
+    let workspace = tempdir().expect("create temp workspace");
+    let proj = workspace.path().join("cancel-rust");
+    fs::create_dir_all(proj.join("target")).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname=\"cancel\"").unwrap();
+    fs::write(proj.join("target/a.bin"), vec![0u8; 512]).unwrap();
+
+    let (tx, _rx) = mpsc::channel();
+    let cancel = AtomicBool::new(true);
+    let summary = scan_streaming(
+        &ScanOptions {
+            roots: vec![workspace.path().to_path_buf()],
+            ..Default::default()
+        },
+        &tx,
+        &cancel,
+    );
+    assert!(summary.cancelled);
 }
 
 fn create_dir_link(target: &Path, link: &Path) -> bool {

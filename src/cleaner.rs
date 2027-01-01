@@ -1,6 +1,7 @@
 use crate::rules::match_artifact;
 use crate::safety::{find_nested_git_metadata, has_git_tracked_files, is_symlink_or_junction};
 use crate::scanner::ArtifactEntry;
+use crate::state::ProtectedList;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::fs;
@@ -45,13 +46,31 @@ pub struct CleanReport {
 }
 
 /// Re-validates every safety invariant right before deleting a target directory:
-/// 1. Target is NOT a symlink or Windows junction/reparse point.
-/// 2. Target exists, is a directory, and is not a filesystem root.
-/// 3. Project markers still verify at deletion time (prevents TOCTOU mistakes).
-/// 4. Target does NOT contain nested `.git` metadata (directory or file) at any depth.
-/// 5. Target does NOT contain any Git-tracked files (fail-closed on git error).
+/// 1. Target is NOT in the user's persisted protected list (fail-closed on load error).
+/// 2. Target is NOT a symlink or Windows junction/reparse point.
+/// 3. Target exists, is a directory, and is not a filesystem root.
+/// 4. Project markers still verify at deletion time (prevents TOCTOU mistakes).
+/// 5. Target does NOT contain nested `.git` metadata (directory or file) at any depth.
+/// 6. Target does NOT contain any Git-tracked files (fail-closed on git error).
 pub fn validate_before_delete(entry: &ArtifactEntry) -> Result<()> {
+    let protected = ProtectedList::load_default()
+        .context("cannot load protected list safely before deletion")?;
+    validate_before_delete_with_protected(entry, &protected)
+}
+
+/// Same as [`validate_before_delete`], using an explicitly supplied [`ProtectedList`].
+pub fn validate_before_delete_with_protected(
+    entry: &ArtifactEntry,
+    protected: &ProtectedList,
+) -> Result<()> {
     let path = &entry.path;
+
+    if let Some(protected_entry) = protected.matching_entry(path) {
+        bail!(
+            "refusing to delete directory in protected list ('{}')",
+            protected_entry.path.display()
+        );
+    }
 
     if is_symlink_or_junction(path) {
         bail!("refusing to delete symlink or junction");
@@ -95,7 +114,19 @@ pub fn validate_before_delete(entry: &ArtifactEntry) -> Result<()> {
 
 /// Removes a single verified artifact directory and returns its byte size on success.
 pub fn clean_single_entry(entry: &ArtifactEntry, mode: DeleteMode, dry_run: bool) -> Result<u64> {
-    validate_before_delete(entry)?;
+    let protected = ProtectedList::load_default()
+        .context("cannot load protected list safely before deletion")?;
+    clean_single_entry_with_protected(entry, mode, dry_run, &protected)
+}
+
+/// Same as [`clean_single_entry`], using an explicitly supplied [`ProtectedList`].
+pub fn clean_single_entry_with_protected(
+    entry: &ArtifactEntry,
+    mode: DeleteMode,
+    dry_run: bool,
+    protected: &ProtectedList,
+) -> Result<u64> {
+    validate_before_delete_with_protected(entry, protected)?;
 
     if dry_run {
         return Ok(entry.size_bytes);
@@ -115,13 +146,39 @@ pub fn clean_single_entry(entry: &ArtifactEntry, mode: DeleteMode, dry_run: bool
 
 /// Removes the given artifact entries using the requested deletion mode.
 pub fn clean_entries(entries: &[ArtifactEntry], mode: DeleteMode, dry_run: bool) -> CleanReport {
+    match ProtectedList::load_default() {
+        Ok(protected) => clean_entries_with_protected(entries, mode, dry_run, &protected),
+        Err(err) => CleanReport {
+            removed: Vec::new(),
+            failed: entries
+                .iter()
+                .map(|entry| CleanFailure {
+                    path: entry.path.clone(),
+                    error: format!("cannot load protected list safely before deletion: {err}"),
+                })
+                .collect(),
+            moved_to_trash_bytes: 0,
+            freed_bytes: 0,
+            dry_run,
+            mode,
+        },
+    }
+}
+
+/// Same as [`clean_entries`], using an explicitly supplied [`ProtectedList`].
+pub fn clean_entries_with_protected(
+    entries: &[ArtifactEntry],
+    mode: DeleteMode,
+    dry_run: bool,
+    protected: &ProtectedList,
+) -> CleanReport {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     let mut moved_to_trash_bytes: u64 = 0;
     let mut freed_bytes: u64 = 0;
 
     for entry in entries {
-        match clean_single_entry(entry, mode, dry_run) {
+        match clean_single_entry_with_protected(entry, mode, dry_run, protected) {
             Ok(bytes) => {
                 removed.push(entry.path.clone());
                 match mode {
