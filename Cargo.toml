@@ -1,6 +1,6 @@
 [package]
 name = "devsweep"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "A fast, safe, cross-platform CLI, TUI & GUI tool to find and clean build artifacts across multi-language projects."
 license = "MIT"
@@ -24,6 +24,7 @@ gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
 
 [dependencies]
 anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 eframe = { version = "0.31", optional = true }

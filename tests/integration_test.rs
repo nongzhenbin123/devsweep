@@ -840,6 +840,184 @@ fn streaming_scan_stops_promptly_when_cancelled() {
     assert!(summary.cancelled);
 }
 
+#[test]
+fn cli_scan_and_clean_fail_with_nonzero_exit_when_protected_json_is_corrupt() {
+    let workspace = tempdir().expect("create temp workspace");
+    let data_dir = tempdir().expect("create isolated temp data dir");
+
+    let proj = workspace.path().join("demo-rust");
+    let target = proj.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(target.join("a.bin"), vec![1u8; 1024]).unwrap();
+
+    // Corrupt protected.json
+    let protected_file = data_dir.path().join("protected.json");
+    fs::write(&protected_file, "{ invalid json !!!").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devsweep");
+
+    // 1. `devsweep scan` must fail with non-zero exit code and explain the error.
+    let scan_out = Command::new(bin)
+        .env("DEVSWEEP_DATA_DIR", data_dir.path())
+        .arg("scan")
+        .arg(workspace.path())
+        .output()
+        .expect("run devsweep scan");
+    assert!(
+        !scan_out.status.success(),
+        "devsweep scan must exit non-zero when protected.json is corrupt"
+    );
+    let scan_err = String::from_utf8_lossy(&scan_out.stderr);
+    assert!(
+        scan_err.to_ascii_lowercase().contains("protected"),
+        "expected clear protected-list error on stderr, got: {scan_err}"
+    );
+
+    // 2. `devsweep clean --dry-run` must also fail with non-zero exit code.
+    let dry_out = Command::new(bin)
+        .env("DEVSWEEP_DATA_DIR", data_dir.path())
+        .args(["clean", "--dry-run"])
+        .arg(workspace.path())
+        .output()
+        .expect("run devsweep clean --dry-run");
+    assert!(
+        !dry_out.status.success(),
+        "devsweep clean --dry-run must exit non-zero when protected.json is corrupt"
+    );
+
+    // 3. `devsweep clean --yes --permanent` must fail non-zero and leave files untouched.
+    let clean_out = Command::new(bin)
+        .env("DEVSWEEP_DATA_DIR", data_dir.path())
+        .args(["clean", "--yes", "--permanent"])
+        .arg(workspace.path())
+        .output()
+        .expect("run devsweep clean");
+    assert!(
+        !clean_out.status.success(),
+        "devsweep clean must exit non-zero when protected.json is corrupt"
+    );
+    assert!(target.join("a.bin").exists());
+}
+
+#[test]
+fn persisted_timestamps_display_in_local_timezone_without_utc_suffix() {
+    let dir = tempdir().unwrap();
+
+    let mut protected = ProtectedList::default();
+    protected.add(dir.path().join("proj-a"));
+    let added_display = &protected.entries[0].added_at_display;
+    assert!(
+        !added_display.ends_with("UTC"),
+        "protected timestamp should display in local timezone, got: {added_display}"
+    );
+    assert_eq!(
+        added_display.len(),
+        19,
+        "expected 'YYYY-MM-DD HH:MM:SS' format, got: {added_display}"
+    );
+
+    let mut history = CleanHistory::default();
+    history.push(
+        dir.path().join("proj-a/target"),
+        1024,
+        "trash",
+        true,
+        "已移入回收站".to_string(),
+    );
+    let hist_display = &history.records[0].timestamp_display;
+    assert!(
+        !hist_display.ends_with("UTC"),
+        "history timestamp should display in local timezone, got: {hist_display}"
+    );
+    assert_eq!(
+        hist_display.len(),
+        19,
+        "expected 'YYYY-MM-DD HH:MM:SS' format, got: {hist_display}"
+    );
+}
+
+#[test]
+fn add_or_remove_protected_reloads_from_disk_and_never_overwrites_corrupt_file() {
+    let dir = tempdir().unwrap();
+    let store = dir.path().join("protected.json");
+
+    // Case 1: Corrupt file must fail on add/remove and remain completely untouched on disk.
+    let corrupt_content = "{ corrupt protected json";
+    fs::write(&store, corrupt_content).unwrap();
+
+    let mut stale_mem = ProtectedList::default();
+    let proj_a = dir.path().join("proj-a");
+    fs::create_dir(&proj_a).unwrap();
+
+    assert!(
+        stale_mem.add_and_save_at(&store, proj_a.clone()).is_err(),
+        "add_and_save_at must fail when protected.json on disk is corrupt"
+    );
+    assert_eq!(
+        fs::read_to_string(&store).unwrap(),
+        corrupt_content,
+        "corrupt protected.json must NOT be overwritten on add"
+    );
+
+    stale_mem.add(proj_a.clone());
+    assert!(
+        stale_mem.remove_and_save_at(&store, &proj_a).is_err(),
+        "remove_and_save_at must fail when protected.json on disk is corrupt"
+    );
+    assert_eq!(
+        fs::read_to_string(&store).unwrap(),
+        corrupt_content,
+        "corrupt protected.json must NOT be overwritten on remove"
+    );
+
+    // Case 2: Valid file modified externally must be reloaded before adding/removing so external
+    // entries are preserved rather than clobbered by stale in-memory state.
+    let proj_b = dir.path().join("proj-b");
+    let proj_c = dir.path().join("proj-c");
+    fs::create_dir(&proj_b).unwrap();
+    fs::create_dir(&proj_c).unwrap();
+
+    let mut initial = ProtectedList::default();
+    initial.add(proj_a.clone());
+    initial.save_to(&store).unwrap();
+
+    // Window 1 has a stale in-memory copy containing only [proj_a].
+    let mut window1_mem = ProtectedList::load_from(&store).unwrap();
+
+    // External writer (e.g. Window 2) adds proj_b to disk.
+    let mut window2_mem = ProtectedList::load_from(&store).unwrap();
+    window2_mem.add(proj_b.clone());
+    window2_mem.save_to(&store).unwrap();
+
+    // Window 1 adds proj_c -> must reload from disk first so proj_b is NOT lost!
+    assert!(window1_mem.add_and_save_at(&store, proj_c.clone()).unwrap());
+    let reloaded = ProtectedList::load_from(&store).unwrap();
+    assert!(reloaded.is_protected(&proj_a));
+    assert!(
+        reloaded.is_protected(&proj_b),
+        "external entry proj_b must not be lost when another caller adds proj_c"
+    );
+    assert!(reloaded.is_protected(&proj_c));
+
+    // Similarly, removing proj_a using a stale in-memory copy must preserve proj_b and proj_c.
+    let mut stale_for_remove = ProtectedList::default();
+    stale_for_remove.add(proj_a.clone());
+    assert!(stale_for_remove
+        .remove_and_save_at(&store, &proj_a)
+        .unwrap());
+    let reloaded2 = ProtectedList::load_from(&store).unwrap();
+    assert!(!reloaded2.is_protected(&proj_a));
+    assert!(
+        reloaded2.is_protected(&proj_b),
+        "external entry proj_b must not be lost on remove"
+    );
+    assert!(
+        reloaded2.is_protected(&proj_c),
+        "external entry proj_c must not be lost on remove"
+    );
+}
+
 fn create_dir_link(target: &Path, link: &Path) -> bool {
     #[cfg(unix)]
     {

@@ -1,10 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use devsweep::cleaner::{clean_entries, DeleteMode};
 use devsweep::cli::{Cli, Commands};
 use devsweep::rules::{RiskLevel, BUILTIN_RULES};
 use devsweep::scanner::{scan, ArtifactEntry, ScanReport};
-use devsweep::state::CleanHistory;
+use devsweep::state::{CleanHistory, ProtectedList};
 use humansize::{format_size, BINARY};
 use std::io::{self, IsTerminal, Write};
 
@@ -18,7 +18,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Scan { paths, json }) => {
-            let options = cli.build_scan_options(paths);
+            let protected = ProtectedList::load_default()
+                .context("failed to load protected list; aborting scan for safety")?;
+            let mut options = cli.build_scan_options(paths);
+            options.protected_list = Some(protected);
             let report = scan(&options);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -34,7 +37,10 @@ fn main() -> Result<()> {
             yes,
             json,
         }) => {
-            let options = cli.build_scan_options(paths);
+            let protected = ProtectedList::load_default()
+                .context("failed to load protected list; aborting clean for safety")?;
+            let mut options = cli.build_scan_options(paths);
+            options.protected_list = Some(protected);
             let report = scan(&options);
 
             let (targets, skipped_caution): (Vec<ArtifactEntry>, Vec<ArtifactEntry>) = report
@@ -89,11 +95,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         None => {
-            let options = cli.build_scan_options(&[]);
+            let mut options = cli.build_scan_options(&[]);
             if io::stdout().is_terminal() && io::stdin().is_terminal() {
                 // Non-blocking TUI: launches immediately and streams scan results from a background thread.
                 devsweep::tui::run(options, delete_mode)
             } else {
+                let protected = ProtectedList::load_default()
+                    .context("failed to load protected list; aborting scan for safety")?;
+                options.protected_list = Some(protected);
                 let report = scan(&options);
                 print_scan_table(&report);
                 Ok(())

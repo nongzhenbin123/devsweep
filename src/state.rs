@@ -1,5 +1,6 @@
 use crate::safety::same_path;
 use anyhow::{Context, Result};
+use chrono::{FixedOffset, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,17 @@ pub struct ProtectedEntry {
     pub added_at_display: String,
 }
 
+impl ProtectedEntry {
+    /// Returns the entry's added timestamp formatted in the current local timezone.
+    pub fn display_added_time(&self) -> String {
+        if self.added_at_unix > 0 {
+            format_unix_local(self.added_at_unix)
+        } else {
+            self.added_at_display.clone()
+        }
+    }
+}
+
 /// Persisted list of protected project directories ("never clean this project").
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProtectedList {
@@ -117,7 +129,7 @@ impl ProtectedList {
         self.entries.push(ProtectedEntry {
             path: normalized,
             added_at_unix: now,
-            added_at_display: format_unix_utc(now),
+            added_at_display: format_unix_local(now),
         });
         true
     }
@@ -127,6 +139,44 @@ impl ProtectedList {
         let before = self.entries.len();
         self.entries.retain(|e| !same_path(&e.path, target));
         self.entries.len() != before
+    }
+
+    /// Reloads the protected list from `path`, adds `project_root`, and saves back atomically.
+    /// If reading `path` fails (e.g. corrupt JSON), returns an error without overwriting the file.
+    pub fn add_and_save_at(&mut self, path: &Path, project_root: PathBuf) -> Result<bool> {
+        let mut latest = Self::load_from(path)?;
+        let added = latest.add(project_root);
+        if added {
+            latest.save_to(path)?;
+        }
+        *self = latest;
+        Ok(added)
+    }
+
+    /// Same as [`Self::add_and_save_at`] using the default persisted path.
+    pub fn add_and_save_default(&mut self, project_root: PathBuf) -> Result<bool> {
+        let path = default_protected_list_path()
+            .context("could not determine default path for protected list")?;
+        self.add_and_save_at(&path, project_root)
+    }
+
+    /// Reloads the protected list from `path`, removes `target`, and saves back atomically.
+    /// If reading `path` fails (e.g. corrupt JSON), returns an error without overwriting the file.
+    pub fn remove_and_save_at(&mut self, path: &Path, target: &Path) -> Result<bool> {
+        let mut latest = Self::load_from(path)?;
+        let removed = latest.remove(target);
+        if removed {
+            latest.save_to(path)?;
+        }
+        *self = latest;
+        Ok(removed)
+    }
+
+    /// Same as [`Self::remove_and_save_at`] using the default persisted path.
+    pub fn remove_and_save_default(&mut self, target: &Path) -> Result<bool> {
+        let path = default_protected_list_path()
+            .context("could not determine default path for protected list")?;
+        self.remove_and_save_at(&path, target)
     }
 
     /// Returns the matching `ProtectedEntry` if `candidate` is equal to or inside any
@@ -152,6 +202,17 @@ pub struct HistoryRecord {
     pub mode: String,
     pub success: bool,
     pub result: String,
+}
+
+impl HistoryRecord {
+    /// Returns the record timestamp formatted in the current local timezone.
+    pub fn display_time(&self) -> String {
+        if self.timestamp_unix > 0 {
+            format_unix_local(self.timestamp_unix)
+        } else {
+            self.timestamp_display.clone()
+        }
+    }
 }
 
 /// Persisted log of past clean operations (newest first).
@@ -203,7 +264,7 @@ impl CleanHistory {
             0,
             HistoryRecord {
                 timestamp_unix: now,
-                timestamp_display: format_unix_utc(now),
+                timestamp_display: format_unix_local(now),
                 path,
                 size_bytes,
                 mode: mode.to_string(),
@@ -335,31 +396,24 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Formats a Unix timestamp in seconds as `YYYY-MM-DD HH:MM:SS UTC` without external dependencies.
-pub fn format_unix_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+/// Formats a Unix timestamp in seconds in the system's local timezone as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_unix_local(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| Local.timestamp_opt(s, 0).single())
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| format_unix_with_offset(secs, 0))
 }
 
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
+/// Formats a Unix timestamp in seconds with an explicit UTC offset (in seconds).
+pub fn format_unix_with_offset(secs: u64, offset_secs: i32) -> String {
+    let offset = FixedOffset::east_opt(offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset 0 is valid"));
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| offset.timestamp_opt(s, 0).single())
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "1970-01-01 00:00:00".to_string())
 }
 
 #[cfg(test)]
@@ -443,8 +497,19 @@ mod tests {
     }
 
     #[test]
-    fn formats_unix_epoch_and_known_date() {
-        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(format_unix_utc(1_704_067_200), "2024-01-01 00:00:00 UTC");
+    fn formats_timestamps_with_timezone_offset_and_local() {
+        // 2024-01-01 00:00:00 UTC -> 2024-01-01 08:00:00 in UTC+8
+        assert_eq!(
+            format_unix_with_offset(1_704_067_200, 8 * 3600),
+            "2024-01-01 08:00:00"
+        );
+        // 2024-01-01 00:00:00 UTC -> 2023-12-31 19:00:00 in UTC-5
+        assert_eq!(
+            format_unix_with_offset(1_704_067_200, -5 * 3600),
+            "2023-12-31 19:00:00"
+        );
+        let local = format_unix_local(1_704_067_200);
+        assert_eq!(local.len(), 19);
+        assert!(!local.ends_with("UTC"));
     }
 }

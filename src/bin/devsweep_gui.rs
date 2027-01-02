@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("devsweep - 开发缓存安全清理工具 (v0.3.0)")
+            .with_title("devsweep - 开发缓存安全清理工具 (v0.3.1)")
             .with_inner_size([1200.0, 740.0])
             .with_min_inner_size([920.0, 540.0]),
         ..Default::default()
@@ -344,11 +344,16 @@ impl DevSweepGui {
     }
 
     fn protect_project(&mut self, project_root: PathBuf, project_name: String) {
-        let added = self.protected_list.add(project_root.clone());
-        if let Err(err) = self.protected_list.save_default() {
-            self.last_error = Some(format!("保存保护名单失败：{err}"));
-            return;
-        }
+        let added = match self
+            .protected_list
+            .add_and_save_default(project_root.clone())
+        {
+            Ok(added) => added,
+            Err(err) => {
+                self.last_error = Some(format!("更新保护名单失败（未覆盖原文件）：{err}"));
+                return;
+            }
+        };
 
         // Immediately remove all entries under this protected project from list and selection.
         let protected_ref = &self.protected_list;
@@ -368,15 +373,19 @@ impl DevSweepGui {
     }
 
     fn remove_protected(&mut self, target: &Path) {
-        if self.protected_list.remove(target) {
-            if let Err(err) = self.protected_list.save_default() {
-                self.last_error = Some(format!("保存保护名单失败：{err}"));
-                return;
+        match self.protected_list.remove_and_save_default(target) {
+            Ok(true) => {
+                self.status_text = format!(
+                    "已从保护名单移除 {}（点击「重新扫描」可重新检测该项目）。",
+                    target.display()
+                );
             }
-            self.status_text = format!(
-                "已从保护名单移除 {}（点击「重新扫描」可重新检测该项目）。",
-                target.display()
-            );
+            Ok(false) => {
+                self.status_text = format!("保护名单中未找到 {}。", target.display());
+            }
+            Err(err) => {
+                self.last_error = Some(format!("更新保护名单失败（未覆盖原文件）：{err}"));
+            }
         }
     }
 
@@ -1625,11 +1634,11 @@ impl DevSweepGui {
                                                         .strong()
                                                         .color(Color32::from_rgb(15, 23, 42)),
                                                 );
-                                                if !entry.added_at_display.is_empty() {
+                                                let added_time = entry.display_added_time();
+                                                if !added_time.is_empty() {
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "添加时间：{}",
-                                                            entry.added_at_display
+                                                            "添加时间：{added_time}"
                                                         ))
                                                         .small()
                                                         .color(Color32::from_rgb(100, 116, 139)),
@@ -1731,7 +1740,7 @@ impl DevSweepGui {
                                 let rec = &self.clean_history.records[row.index()];
                                 row.col(|ui| {
                                     ui.label(
-                                        RichText::new(&rec.timestamp_display)
+                                        RichText::new(rec.display_time())
                                             .color(Color32::from_rgb(71, 85, 105)),
                                     );
                                 });
